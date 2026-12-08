@@ -1,4 +1,4 @@
-"""Bidirectional git sync for automations (local/self-hosted mode only).
+"""Bidirectional git sync for automations, one repo per organization.
 
 Conflict policy: a `dirty` automation -- one changed via the API since its last
 sync -- wins over a conflicting git-side change in the same cycle. The VM is
@@ -6,17 +6,21 @@ the source of truth for anything not yet pushed.
 """
 
 import asyncio
+import hashlib
 import logging
 import shutil
 import tarfile
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Final, NamedTuple
 
+from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -28,15 +32,25 @@ from openhands.automation.config import (
     normalize_git_sync_path,
 )
 from openhands.automation.git_sync.client import (
+    GitAuthError,
     GitSyncError,
     commit_and_push,
     diff_names,
     ensure_repo,
+    last_commit_author,
     pull,
 )
 from openhands.automation.git_sync.config_override import (
+    base_git_sync_settings,
+    effective_interval_for,
+    effective_settings_for,
+    get_or_create_org_config,
     resolve_effective_git_sync_settings,
-    resolve_effective_sync_interval_seconds,
+)
+from openhands.automation.git_sync.plugin_spec import (
+    PLUGIN_SPEC_RUNTIME,
+    validate_synced_plugin_entrypoint,
+    validate_synced_plugin_spec,
 )
 from openhands.automation.git_sync.serializer import (
     METADATA_FILENAME,
@@ -48,30 +62,52 @@ from openhands.automation.git_sync.serializer import (
     decrypt_file_tree,
     deserialize_automation,
     encrypt_file_tree,
+    is_encrypted,
     is_generated_path,
     serialize_automation,
 )
 from openhands.automation.models import (
     Automation,
+    AutomationGitSyncOrgConfig,
     AutomationGitSyncState,
+    AutomationState,
     TarballUpload,
     UploadStatus,
 )
-from openhands.automation.schemas import Trigger, validate_command_string
+from openhands.automation.observability_associations import (
+    validate_observability_associations,
+)
+from openhands.automation.outcome_parser_registry import validate_parser_registry
+from openhands.automation.outcome_parsers import (
+    OutcomeParserDefinition,
+    validate_outcome_parsers,
+)
+from openhands.automation.schemas import (
+    Trigger,
+    continue_conversation_keep_alive,
+    validate_command_string,
+)
 from openhands.automation.storage import ObjectNotFoundError, get_file_store
+from openhands.automation.tags import normalize_tags
 from openhands.automation.utils import utcnow
+from openhands.automation.utils.change_events import GIT_SYNC_ACTOR, set_audit_actor
+from openhands.automation.utils.model_profiles import validate_agent_profile_selection
 from openhands.automation.utils.periodic_loop import run_periodic_loop
-from openhands.automation.utils.service_metadata import (
-    get_service_metadata,
-    set_service_metadata,
+from openhands.automation.utils.state import (
+    automation_state_enabled,
+    model_automation_state,
+    parse_automation_enabled,
 )
 from openhands.automation.utils.tarball_validation import (
     build_internal_url,
     build_upload_storage_path,
+    get_org_upload,
     is_valid_external_url,
     parse_internal_upload_id,
 )
+from openhands.automation.utils.time import ensure_utc
 from openhands.automation.utils.timeout import validate_automation_timeout
+from openhands.automation.webhook_policy import validate_trigger_webhook_compatibility
 
 
 logger = logging.getLogger("automation.git_sync")
@@ -80,38 +116,25 @@ logger = logging.getLogger("automation.git_sync")
 # before a UI-set interval takes effect. Each tick is one indexed metadata read.
 _IDLE_POLL_SECONDS: Final[int] = 15
 
-GIT_SYNC_LAST_COMMIT_KEY: Final[str] = "git_sync_last_commit"
-GIT_SYNC_LAST_PATH_KEY: Final[str] = "git_sync_last_path"
-GIT_SYNC_LAST_RUN_AT_KEY: Final[str] = "git_sync_last_run_at"
-GIT_SYNC_LAST_ERROR_KEY: Final[str] = "git_sync_last_error"
-GIT_SYNC_LAST_ERROR_AT_KEY: Final[str] = "git_sync_last_error_at"
+# A crashed cycle leaves its org's lease set. Past this age it reads as expired
+# so the org isn't blocked forever. Generous relative to a cycle, which is a
+# handful of git commands each bounded by git_sync_git_timeout_seconds.
+_SYNC_LEASE_MIN_SECONDS: Final[int] = 300
+_SYNC_LEASE_TIMEOUT_MULTIPLIER: Final[int] = 5
 
 _TRIGGER_ADAPTER: Final[TypeAdapter[Trigger]] = TypeAdapter(Trigger)
 
 
-def is_git_sync_supported() -> bool:
-    """Whether this deployment can sync at all: local mode.
-
-    Deliberately independent of configuration. The background loop starts on
-    this alone and idles until a repo and interval exist, because both are
-    routine config the UI supplies at runtime: gating the loop on them left it
-    unstarted -- and `mark_git_sync_dirty` a no-op -- for the process lifetime,
-    so a UI-configured repo reported a healthy sync while never exporting
-    anything.
-
-    Local mode is required because one repo maps to one agent server.
-    """
-    return get_config().service.is_local_mode
-
-
 def is_git_sync_active() -> bool:
-    """Whether git sync is on from env alone: supported, with a repo set.
+    """Whether git sync is on from env alone: a repo is set and not paused.
 
-    Reads only boot-time env config, so it says nothing about a runtime-
-    configured repo. Callers needing the overrides must resolve the effective
-    settings themselves, as the router's `_is_effectively_enabled` does.
+    Reads only boot-time env config, so it says nothing about an org's
+    runtime-configured repo; and outside local mode the env-level repo is
+    ignored (see `base_git_sync_settings`), so this is False there. Callers
+    needing an org's overrides must resolve the effective settings themselves,
+    as the router does.
     """
-    return is_git_sync_supported() and get_config().git_sync.enabled
+    return base_git_sync_settings().enabled
 
 
 @dataclass
@@ -122,28 +145,44 @@ class SyncCycleResult:
     exported: int = field(default=0)
     deleted_in_git: int = field(default=0)
     pushed_commit: str | None = field(default=None)
+    # True when another cycle held the org's lease, so nothing ran.
+    skipped: bool = field(default=False)
 
 
 # --- CRUD hook -------------------------------------------------------------
 
 
-async def mark_git_sync_dirty(session: AsyncSession, automation: Automation) -> None:
+async def mark_git_sync_dirty(
+    session: AsyncSession, automation: Automation, *, activation_only: bool = False
+) -> None:
     """Flag an automation as needing (re)export on the next sync cycle.
 
-    Best-effort: no-ops when sync isn't active, and swallows errors inside a
-    SAVEPOINT so the caller's pending changes survive -- some callers treat any
-    exception here as a failed automation creation.
+    Best-effort: swallows errors inside a SAVEPOINT so the caller's pending
+    changes survive -- some callers treat any exception here as a failed
+    automation creation.
 
-    Gates on the deployment supporting sync, not on sync being configured.
-    Requiring a repo URL disabled dirty-marking whenever the repo came from the
-    UI, and gating on the effective `enabled` would drop every edit made while
-    sync is paused; both silently lose changes a later cycle should export.
+    Not gated on the org having sync configured. Requiring a repo URL disabled
+    dirty-marking whenever the repo came from the UI, and gating on the
+    effective `enabled` would drop every edit made while sync is paused; both
+    silently lose changes a later cycle should export. An org that never
+    configures sync just carries one small state row per automation.
+
+    `activation_only` says the change did nothing but switch the automation
+    between ACTIVE and INACTIVE. An org that keeps activation local never
+    exports that, so there is nothing to flag -- and flagging it would make
+    the next cycle prefer this copy over a git-side edit for no reason.
     """
-    if not is_git_sync_supported():
-        return
-
     try:
         async with session.begin_nested():
+            if (
+                activation_only
+                and (
+                    await resolve_effective_git_sync_settings(
+                        session, automation.org_id
+                    )
+                ).git_sync_keep_activation_local
+            ):
+                return
             await _mark_git_sync_dirty_inner(session, automation)
     except Exception:
         logger.exception(
@@ -175,7 +214,10 @@ async def _mark_git_sync_dirty_inner(
             async with session.begin_nested():
                 session.add(
                     AutomationGitSyncState(
-                        automation_id=automation.id, slug=slug, dirty=True
+                        automation_id=automation.id,
+                        org_id=automation.org_id,
+                        slug=slug,
+                        dirty=True,
                     )
                 )
                 await session.flush()
@@ -195,11 +237,21 @@ async def _mark_git_sync_dirty_inner(
 
 
 def _resolve_workdir(
-    git_settings: GitSyncSettings, service_settings: ServiceSettings
+    git_settings: GitSyncSettings, service_settings: ServiceSettings, org_id: uuid.UUID
 ) -> Path:
+    """Where this org's checkout lives.
+
+    Local mode has one org and keeps the historical layout, so an existing
+    checkout is reused. Elsewhere each org gets its own directory: the pod's
+    disk is shared by every org it syncs.
+    """
     if git_settings.git_sync_local_workdir:
-        return Path(git_settings.git_sync_local_workdir)
-    return Path(service_settings.workspace_base) / "git-sync"
+        root = Path(git_settings.git_sync_local_workdir)
+    else:
+        root = Path(service_settings.workspace_base) / "git-sync"
+    if service_settings.is_local_mode:
+        return root
+    return root / str(org_id)
 
 
 def _read_directory_files(directory: Path) -> dict[str, bytes]:
@@ -263,6 +315,43 @@ def _remove_exported_automation(directory: Path) -> None:
         directory.rmdir()
 
 
+# Resolves the author of the commit behind an imported directory, for the log.
+CommitAuthor = Callable[[], Awaitable[str]]
+
+
+async def _unknown_author() -> str:
+    return "unknown author"
+
+
+# --- Import owner -------------------------------------------------------------
+
+
+class _Owner(NamedTuple):
+    """Identity an automation created from git is stamped with."""
+
+    user_id: uuid.UUID
+    org_id: uuid.UUID
+
+
+def _import_owner(org_config: AutomationGitSyncOrgConfig) -> _Owner | None:
+    """Who owns automations created from git for this org, if anyone can.
+
+    The admin who last saved the org's Git Sync config: an automation runs as
+    its owner, and in cloud mode that means minting the owner's API key, so it
+    has to be a real member of the org. Local mode has no such user and keeps
+    its deterministic local identity. `None` -- an org row never saved from
+    the UI, outside local mode -- makes the import skip new directories (see
+    `_create_automation_from_git`); already-synced automations keep their
+    owner and update as usual.
+    """
+    if org_config.configured_by_user_id is not None:
+        return _Owner(org_config.configured_by_user_id, org_config.org_id)
+    if get_config().service.is_local_mode:
+        local = _get_local_user()
+        return _Owner(local.user_id, local.org_id)
+    return None
+
+
 # --- Tarball storage helpers --------------------------------------------------
 
 
@@ -286,10 +375,7 @@ async def _read_tarball_bytes(
     upload_id = parse_internal_upload_id(automation.tarball_path)
     if upload_id is None:
         return None
-    result = await session.execute(
-        select(TarballUpload).where(TarballUpload.id == upload_id)
-    )
-    upload = result.scalars().first()
+    upload = await get_org_upload(session, upload_id, automation.org_id)
     if upload is None:
         raise TarballUnavailableError(
             f"automation {automation.id} references missing upload {upload_id}"
@@ -358,27 +444,24 @@ async def _stored_tarball_matches(
 
 
 async def _delete_superseded_upload(
-    session: AsyncSession, tarball_path: str, pending_storage_deletes: list[str]
+    session: AsyncSession, automation: Automation, pending_storage_deletes: list[str]
 ) -> None:
     """Mark the upload an automation just stopped pointing at for removal.
 
     Without this, every git-side edit left the previous upload row and file
     referenced by nothing, so routine PR edits accumulated a tarball copy per
     merge with no reaper to collect them. Mirrors the cleanup
-    `regenerate_preset_prompt_tarball` does for prompt edits.
+    `regenerate_preset_tarball` does for prompt and repository edits.
 
     Soft-deletes the record in the current transaction; the storage object is
     only queued on `pending_storage_deletes` and removed after the cycle's
     commit. Deleting before the commit destroyed the object irreversibly while
     a rollback revived the record, stranding it pointing at a missing object.
     """
-    upload_id = parse_internal_upload_id(tarball_path)
+    upload_id = parse_internal_upload_id(automation.tarball_path)
     if upload_id is None:
         return
-    result = await session.execute(
-        select(TarballUpload).where(TarballUpload.id == upload_id)
-    )
-    upload = result.scalars().first()
+    upload = await get_org_upload(session, upload_id, automation.org_id)
     if upload is None or upload.deleted_at is not None:
         return
 
@@ -407,6 +490,7 @@ async def _resolve_tarball_path(
     slug: str,
     existing: Automation | None,
     pending_storage_deletes: list[str],
+    owner: _Owner,
 ) -> str:
     if deserialized.tarball_bytes is not None:
         if existing is not None and await _stored_tarball_matches(
@@ -417,18 +501,15 @@ async def _resolve_tarball_path(
             # of identical content on every such edit.
             return existing.tarball_path
 
-        local_user = _get_local_user()
         new_path = await _write_tarball_upload(
             session,
-            local_user.user_id,
-            local_user.org_id,
+            owner.user_id,
+            owner.org_id,
             deserialized.tarball_bytes,
             slug,
         )
         if existing is not None:
-            await _delete_superseded_upload(
-                session, existing.tarball_path, pending_storage_deletes
-            )
+            await _delete_superseded_upload(session, existing, pending_storage_deletes)
         return new_path
 
     tarball_source = fields.get("tarball_source") or {}
@@ -451,13 +532,17 @@ async def _validate_and_resolve_fields(
     deserialized: DeserializedAutomation,
     slug: str,
     pending_storage_deletes: list[str],
+    owner: _Owner,
     existing: Automation | None = None,
+    keep_activation_local: bool = False,
 ) -> dict:
     """Validate automation.yaml fields and resolve a tarball_path, mirroring
     the API request schemas (schemas.py).
 
     Returns a dict rather than mutating an Automation field by field, so a
     failure partway through can't leave a half-applied automation.
+
+    `keep_activation_local` is the org's `git_sync_keep_activation_local`.
     """
     name = fields.get("name")
     raw_entrypoint = fields.get("entrypoint")
@@ -465,47 +550,177 @@ async def _validate_and_resolve_fields(
         raise ValueError("automation.yaml missing required 'name' or 'entrypoint'")
 
     trigger = _TRIGGER_ADAPTER.validate_python(fields.get("trigger") or {})
-    entrypoint = validate_command_string(raw_entrypoint, "entrypoint", allow_none=False)
+    await validate_trigger_webhook_compatibility(
+        owner.org_id, trigger.model_dump(), session
+    )
+
+    # A ValueError skips the directory, like every other invalid field.
+    keep_alive = continue_conversation_keep_alive(trigger, fields.get("keep_alive"))
+    observability_associations = validate_observability_associations(
+        fields.get("observability_associations")
+    )
+    raw_parsers = fields.get("outcome_parsers")
+    if raw_parsers is not None and not isinstance(raw_parsers, list):
+        raise ValueError("automation.yaml 'outcome_parsers' must be a list")
+    if raw_parsers is not None and fields.get("plugin_spec") is not None:
+        raise ValueError(
+            "automation.yaml 'outcome_parsers' is not allowed with 'plugin_spec'"
+        )
+    parsers = (
+        validate_outcome_parsers(
+            [OutcomeParserDefinition.model_validate(item) for item in raw_parsers]
+        )
+        if raw_parsers is not None
+        else None
+    )
+    try:
+        await validate_parser_registry(
+            session, owner.org_id, existing.factory_id if existing else None, parsers
+        )
+    except HTTPException as exc:
+        raise ValueError(exc.detail) from exc
+    # Export omits an empty list, so a missing key means no tags.
+    raw_tags = fields.get("tags") or []
+    if not isinstance(raw_tags, list):
+        raise ValueError("automation.yaml 'tags' must be a list")
+    tags = normalize_tags(raw_tags)
+    entrypoint = (
+        validate_synced_plugin_entrypoint(raw_entrypoint)
+        if fields.get("plugin_spec") is not None
+        else validate_command_string(raw_entrypoint, "entrypoint", allow_none=False)
+    )
     setup_script_path = validate_command_string(
         fields.get("setup_script_path"), "setup_script_path"
     )
     timeout = validate_automation_timeout(fields.get("timeout"))
-    tarball_path = await _resolve_tarball_path(
-        session, fields, deserialized, slug, existing, pending_storage_deletes
+
+    raw_state = fields.get("state")
+    raw_enabled = fields.get("enabled")
+
+    requested_enabled = parse_automation_enabled(raw_enabled)
+    if raw_state is None and raw_enabled is None:
+        # Neither key given (or both empty in YAML): an update keeps the current
+        # value, and a new folder imports INACTIVE so a person turns it on.
+        # Anyone who can push to the repo could otherwise start an automation
+        # as its owner.
+        state = existing.state if existing is not None else AutomationState.INACTIVE
+        requested_enabled = automation_state_enabled(state)
+    else:
+        if requested_enabled is None:
+            requested_enabled = True
+        state = model_automation_state(raw_state, requested_enabled)
+    enabled = automation_state_enabled(state)
+
+    if existing is not None and state == AutomationState.DRAFT != existing.state:
+        raise ValueError("existing automations cannot be moved to draft state")
+    if (
+        raw_state is not None
+        and raw_enabled is not None
+        and requested_enabled != enabled
+    ):
+        raise ValueError("enabled must be true only when state is ACTIVE")
+    if (
+        keep_activation_local
+        and state != AutomationState.DRAFT
+        and (existing is None or existing.state != AutomationState.DRAFT)
+    ):
+        # Whether it runs is this org's call, whatever git says: an update
+        # keeps the current status and a new folder starts INACTIVE. Applied
+        # after the checks above so invalid values are still refused, and not
+        # to drafts, whose transitions are not an activation status.
+        state = existing.state if existing is not None else AutomationState.INACTIVE
+        enabled = automation_state_enabled(state)
+
+    agent_profile_id = (
+        uuid.UUID(fields["agent_profile_id"])
+        if fields.get("agent_profile_id")
+        else None
     )
+    try:
+        validate_agent_profile_selection(agent_profile_id, fields.get("model"))
+    except HTTPException as exc:
+        raise ValueError(exc.detail) from exc
+    plugin_spec = fields.get("plugin_spec")
+    if plugin_spec is not None:
+        plugin_spec = validate_synced_plugin_spec(plugin_spec)
+        source = fields.get("tarball_source") or {}
+        if (
+            deserialized.tarball_bytes is not None
+            or source.get("url") != PLUGIN_SPEC_RUNTIME
+        ):
+            raise ValueError(
+                "plugin_spec requires plugin-spec://runtime without tarball files"
+            )
+        tarball_path = PLUGIN_SPEC_RUNTIME
+    else:
+        tarball_path = await _resolve_tarball_path(
+            session,
+            fields,
+            deserialized,
+            slug,
+            existing,
+            pending_storage_deletes,
+            owner,
+        )
 
     return {
         "name": name,
+        "description": fields.get("description"),
         "model": fields.get("model"),
+        "agent_profile_id": agent_profile_id,
         "trigger": trigger.model_dump(),
+        "observability_associations": observability_associations,
+        "outcome_parsers": [parser.model_dump() for parser in parsers]
+        if parsers is not None
+        else None,
+        "tags": tags,
         "entrypoint": entrypoint,
         "setup_script_path": setup_script_path,
         "timeout": timeout,
-        "keep_alive": fields.get("keep_alive"),
-        # `dict.get`'s default only applies when the key is absent. A hand edit
-        # leaving "enabled:" empty is valid YAML parsing to None, and
-        # bool(None) would silently disable a live automation on import.
-        "enabled": True if fields.get("enabled") is None else bool(fields["enabled"]),
+        "keep_alive": keep_alive,
+        "enabled": enabled,
+        "state": state,
         "prompt": fields.get("prompt"),
         "preset_metadata": fields.get("preset_metadata"),
         "tarball_path": tarball_path,
+        "plugin_spec": plugin_spec,
     }
 
 
 async def _create_automation_from_git(
     session: AsyncSession,
+    owner: _Owner | None,
     slug: str,
     deserialized: DeserializedAutomation,
     dir_files: dict[str, bytes],
     head: str,
     pending_storage_deletes: list[str],
+    commit_author: CommitAuthor = _unknown_author,
+    keep_activation_local: bool = False,
 ) -> None:
+    if owner is None:
+        # A ValueError skips just this directory (see the import loop) rather
+        # than aborting the cycle: exports and updates don't need an owner.
+        raise ValueError(
+            "no user to own automations imported from git; save the Git Sync "
+            "configuration once so imports have an owner to run as"
+        )
     values = await _validate_and_resolve_fields(
-        session, deserialized.fields, deserialized, slug, pending_storage_deletes
+        session,
+        deserialized.fields,
+        deserialized,
+        slug,
+        pending_storage_deletes,
+        owner,
+        keep_activation_local=keep_activation_local,
     )
-    local_user = _get_local_user()
+    # The admin who saved the Git Sync config both creates it and is its
+    # run-as identity.
     automation = Automation(
-        user_id=local_user.user_id, org_id=local_user.org_id, **values
+        user_id=owner.user_id,
+        created_by_user_id=owner.user_id,
+        org_id=owner.org_id,
+        **values,
     )
     session.add(automation)
     await session.flush()
@@ -513,6 +728,7 @@ async def _create_automation_from_git(
     session.add(
         AutomationGitSyncState(
             automation_id=automation.id,
+            org_id=owner.org_id,
             slug=slug,
             content_hash=compute_content_hash(dir_files),
             last_synced_commit=head,
@@ -520,7 +736,19 @@ async def _create_automation_from_git(
             dirty=False,
         )
     )
-    logger.info("Imported new automation %s from git (slug=%r)", automation.id, slug)
+    logger.info(
+        "Imported new automation %s from git (slug=%r, last commit by %s)",
+        automation.id,
+        slug,
+        await commit_author(),
+    )
+
+
+def _same_trigger(stored: dict, validated: dict) -> bool:
+    try:
+        return _TRIGGER_ADAPTER.validate_python(stored).model_dump() == validated
+    except ValidationError:
+        return False
 
 
 async def _update_automation_from_git(
@@ -530,6 +758,8 @@ async def _update_automation_from_git(
     dir_files: dict[str, bytes],
     head: str,
     pending_storage_deletes: list[str],
+    commit_author: CommitAuthor = _unknown_author,
+    keep_activation_local: bool = False,
 ) -> None:
     new_hash = compute_content_hash(dir_files)
     if new_hash == state.content_hash:
@@ -550,15 +780,26 @@ async def _update_automation_from_git(
         deserialized,
         state.slug,
         pending_storage_deletes,
+        _Owner(automation.user_id, automation.org_id),
         existing=automation,
+        keep_activation_local=keep_activation_local,
     )
     for column, value in values.items():
+        if column == "trigger" and _same_trigger(automation.trigger, value):
+            # A stored trigger may lack defaults the validated one carries;
+            # do not rewrite it, so the audit row does not list it.
+            continue
         setattr(automation, column, value)
 
     state.content_hash = new_hash
     state.last_synced_commit = head
     state.last_synced_at = utcnow()
-    logger.info("Updated automation %s from git (slug=%r)", automation.id, state.slug)
+    logger.info(
+        "Updated automation %s from git (slug=%r, last commit by %s)",
+        automation.id,
+        state.slug,
+        await commit_author(),
+    )
 
 
 async def _changed_slugs_since(
@@ -623,6 +864,8 @@ def _list_slug_directories(sync_root: Path) -> dict[str, Path]:
 
 async def _import_from_git(
     session: AsyncSession,
+    org_id: uuid.UUID,
+    owner: _Owner | None,
     workdir: Path,
     sync_root: Path,
     sync_path: str,
@@ -630,6 +873,7 @@ async def _import_from_git(
     head: str,
     timeout: float,
     encryption_key: str,
+    keep_activation_local: bool,
     result: SyncCycleResult,
     pending_storage_deletes: list[str],
 ) -> None:
@@ -645,7 +889,17 @@ async def _import_from_git(
         else {slug: d for slug, d in all_dirs.items() if slug in changed_slugs}
     )
 
-    states = (await session.execute(select(AutomationGitSyncState))).scalars().all()
+    states = (
+        (
+            await session.execute(
+                select(AutomationGitSyncState).where(
+                    AutomationGitSyncState.org_id == org_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     states_by_slug = {s.slug: s for s in states}
 
     for slug, directory in dirs_to_process.items():
@@ -655,6 +909,13 @@ async def _import_from_git(
             continue
 
         dir_files = await asyncio.to_thread(_read_directory_files, directory)
+
+        # Looked up only when a create or update logs it, not for every
+        # directory the diff touched.
+        async def commit_author(directory: Path = directory) -> str:
+            author = await last_commit_author(workdir, directory, timeout)
+            return author or "unknown author"
+
         # A rolled-back savepoint revives the soft-deleted upload rows queued
         # inside it, so their storage paths must not stay pending for deletion.
         pending_snapshot = len(pending_storage_deletes)
@@ -672,11 +933,14 @@ async def _import_from_git(
                 if state is None:
                     await _create_automation_from_git(
                         session,
+                        owner,
                         slug,
                         deserialized,
                         dir_files,
                         head,
                         pending_storage_deletes,
+                        commit_author,
+                        keep_activation_local,
                     )
                     result.imported += 1
                 else:
@@ -687,6 +951,8 @@ async def _import_from_git(
                         dir_files,
                         head,
                         pending_storage_deletes,
+                        commit_author,
+                        keep_activation_local,
                     )
         except (ValidationError, ValueError) as e:
             del pending_storage_deletes[pending_snapshot:]
@@ -718,6 +984,7 @@ async def _import_from_git(
         automation = await session.get(Automation, state.automation_id)
         if automation is not None and automation.deleted_at is None:
             automation.enabled = False
+            automation.state = AutomationState.INACTIVE
             automation.deleted_at = utcnow()
             result.deleted_in_db += 1
             logger.info("Soft-deleted automation %s (removed from git)", automation.id)
@@ -725,7 +992,11 @@ async def _import_from_git(
 
 
 async def _handle_path_change(
-    session: AsyncSession, workdir: Path, old_path: str, new_path: str
+    session: AsyncSession,
+    org_id: uuid.UUID,
+    workdir: Path,
+    old_path: str,
+    new_path: str,
 ) -> None:
     """Re-export every automation after `git_sync_path` changes.
 
@@ -741,7 +1012,11 @@ async def _handle_path_change(
     The old directory is left in place -- deleting from the user's repo on a
     config change is not this loop's call -- so it is reported loudly instead.
     """
-    await session.execute(update(AutomationGitSyncState).values(dirty=True))
+    await session.execute(
+        update(AutomationGitSyncState)
+        .where(AutomationGitSyncState.org_id == org_id)
+        .values(dirty=True)
+    )
 
     old_root = workdir / old_path
     leftover = (
@@ -763,8 +1038,8 @@ async def _handle_path_change(
 # --- Export (DB -> git) -------------------------------------------------------
 
 
-async def _backfill_missing_states(session: AsyncSession) -> int:
-    """Create state rows for live automations that have never had one.
+async def _backfill_missing_states(session: AsyncSession, org_id: uuid.UUID) -> int:
+    """Create state rows for the org's live automations that never had one.
 
     `mark_git_sync_dirty` fires only on an API create/update/delete, so
     automations predating git sync had no state row -- and the export only
@@ -779,6 +1054,7 @@ async def _backfill_missing_states(session: AsyncSession) -> int:
         (
             await session.execute(
                 select(Automation).where(
+                    Automation.org_id == org_id,
                     Automation.deleted_at.is_(None),
                     ~select(AutomationGitSyncState.automation_id)
                     .where(AutomationGitSyncState.automation_id == Automation.id)
@@ -793,13 +1069,23 @@ async def _backfill_missing_states(session: AsyncSession) -> int:
         return 0
 
     taken = set(
-        (await session.execute(select(AutomationGitSyncState.slug))).scalars().all()
+        (
+            await session.execute(
+                select(AutomationGitSyncState.slug).where(
+                    AutomationGitSyncState.org_id == org_id
+                )
+            )
+        )
+        .scalars()
+        .all()
     )
     for automation in missing:
         slug = compute_slug(automation.name, automation.id, taken=taken)
         taken.add(slug)
         session.add(
-            AutomationGitSyncState(automation_id=automation.id, slug=slug, dirty=True)
+            AutomationGitSyncState(
+                automation_id=automation.id, org_id=org_id, slug=slug, dirty=True
+            )
         )
 
     await session.flush()
@@ -819,6 +1105,10 @@ def _exported_content_is_current(
     Compares decrypted plaintext, not the bytes on disk: Fernet uses a fresh IV
     per encryption, so identical content re-encrypts to different ciphertext
     and every cycle would look changed. Only serializer-owned paths count.
+
+    With a key set, a file still on disk as plaintext is stale too, though it
+    decrypts (passes through) to the same content: it was written before the
+    key was, and skipping it would leave it readable in the repo.
     """
     if not directory.is_dir():
         return False
@@ -829,6 +1119,8 @@ def _exported_content_is_current(
             if is_generated_path(name)
         }
         if encryption_key:
+            if not all(is_encrypted(content) for content in on_disk.values()):
+                return False
             on_disk = decrypt_file_tree(on_disk, encryption_key)
     except Exception:
         # Unreadable or undecryptable (rotated key, corrupted commit): treat as
@@ -842,15 +1134,48 @@ def _exported_content_is_current(
 
 async def _export_dirty_automations(
     session: AsyncSession,
+    org_id: uuid.UUID,
     sync_root: Path,
     encryption_key: str,
+    keep_activation_local: bool,
     result: SyncCycleResult,
 ) -> bool:
+    # Repair exports from versions that silently omitted plugin_spec.
+    plugin_states = (
+        (
+            await session.execute(
+                select(AutomationGitSyncState)
+                .join(Automation, Automation.id == AutomationGitSyncState.automation_id)
+                .where(
+                    AutomationGitSyncState.org_id == org_id,
+                    AutomationGitSyncState.dirty.is_(False),
+                    Automation.tarball_path == PLUGIN_SPEC_RUNTIME,
+                    Automation.deleted_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for state in plugin_states:
+        directory = sync_root / state.slug
+        try:
+            files = await asyncio.to_thread(_read_directory_files, directory)
+            if encryption_key:
+                files = decrypt_file_tree(files, encryption_key)
+            metadata = deserialize_automation(files)
+        except (OSError, ValueError):
+            logger.warning("Could not inspect legacy plugin export %r", state.slug)
+            continue
+        if metadata is not None and "plugin_spec" not in metadata.fields:
+            state.dirty = True
+    await session.flush()
     states = (
         (
             await session.execute(
                 select(AutomationGitSyncState).where(
-                    AutomationGitSyncState.dirty.is_(True)
+                    AutomationGitSyncState.org_id == org_id,
+                    AutomationGitSyncState.dirty.is_(True),
                 )
             )
         )
@@ -875,7 +1200,9 @@ async def _export_dirty_automations(
 
         try:
             tarball_bytes = await _read_tarball_bytes(automation, session)
-            files = serialize_automation(automation, tarball_bytes)
+            files = serialize_automation(
+                automation, tarball_bytes, keep_activation_local=keep_activation_local
+            )
         except Exception:
             logger.exception(
                 "Failed to serialize automation %s for git sync", automation.id
@@ -906,65 +1233,154 @@ async def _export_dirty_automations(
 
 # --- Cycle + loop --------------------------------------------------------------
 
-# Serializes cycles so the periodic loop and a manual trigger never race on the
-# same git workdir.
-_sync_cycle_lock: Final[asyncio.Lock] = asyncio.Lock()
 
-# When the cycle holding that lock started, so `GET /status` can report a sync
-# as running instead of leaving callers to infer it from `last_synced_at`.
-# In-process on purpose, the same scope as the lock: a crash mid-cycle can't
-# strand a "still running" flag the way a persisted one would.
-_sync_started_at: datetime | None = None
+def _lease_ttl(git_settings: GitSyncSettings) -> timedelta:
+    return timedelta(
+        seconds=max(
+            _SYNC_LEASE_MIN_SECONDS,
+            _SYNC_LEASE_TIMEOUT_MULTIPLIER * git_settings.git_sync_git_timeout_seconds,
+        )
+    )
 
 
-def get_sync_started_at() -> datetime | None:
-    """When the in-flight sync cycle started, or None if none is running."""
-    return _sync_started_at
+def lease_is_live(
+    started_at: datetime | None,
+    git_settings: GitSyncSettings,
+    now: datetime | None = None,
+) -> bool:
+    """Whether an org's `sync_started_at` marks a cycle that is still running.
+
+    The lease lives on the org's row rather than in-process so every replica
+    reports the same `sync_in_progress`; a stale one -- a cycle that crashed
+    without clearing it -- reads as idle once past the TTL.
+    """
+    if started_at is None:
+        return False
+    return (now or utcnow()) - ensure_utc(started_at) < _lease_ttl(git_settings)
+
+
+async def _acquire_sync_lease(
+    session_factory: async_sessionmaker[AsyncSession],
+    org_id: uuid.UUID,
+    started_at: datetime,
+    ttl: timedelta,
+) -> bool:
+    """Claim the org's lease unless a live cycle holds it.
+
+    One conditional UPDATE, so two replicas -- or the periodic loop on one and
+    a manual trigger on another -- racing for the same org can't both win: the
+    database serializes the writes and exactly one sees a matching row.
+    """
+    async with session_factory() as session:
+        # Local mode may configure the repo from env alone, with no row yet.
+        await get_or_create_org_config(session, org_id)
+        result: CursorResult = await session.execute(  # type: ignore[assignment]
+            update(AutomationGitSyncOrgConfig)
+            .where(
+                AutomationGitSyncOrgConfig.org_id == org_id,
+                or_(
+                    AutomationGitSyncOrgConfig.sync_started_at.is_(None),
+                    AutomationGitSyncOrgConfig.sync_started_at < started_at - ttl,
+                ),
+            )
+            .values(sync_started_at=started_at)
+            # The database decides the match and `rowcount` reports it. The
+            # default also re-evaluates the WHERE in Python against the row
+            # loaded above, where SQLite's naive timestamp can't be compared
+            # with the aware `started_at` and raised instead of skipping.
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+        return result.rowcount == 1
+
+
+async def _release_sync_lease(
+    session_factory: async_sessionmaker[AsyncSession],
+    org_id: uuid.UUID,
+    started_at: datetime,
+) -> None:
+    """Clear the lease, but only if it is still ours.
+
+    A cycle that outlived the TTL may have been superseded by another
+    replica's; that one's timestamp differs from ours, so it is left alone.
+    """
+    async with session_factory() as session:
+        await session.execute(
+            update(AutomationGitSyncOrgConfig)
+            .where(
+                AutomationGitSyncOrgConfig.org_id == org_id,
+                AutomationGitSyncOrgConfig.sync_started_at == started_at,
+            )
+            .values(sync_started_at=None)
+            # As in `_acquire_sync_lease`: nothing in this session is read
+            # afterwards, so the database alone decides the match.
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
 
 
 async def run_sync_cycle(
     session_factory: async_sessionmaker[AsyncSession],
+    org_id: uuid.UUID,
     git_settings: GitSyncSettings,
     service_settings: ServiceSettings,
 ) -> SyncCycleResult:
-    """Run one full pull -> import -> export -> push sync cycle."""
-    global _sync_started_at
-    async with _sync_cycle_lock:
-        _sync_started_at = utcnow()
-        try:
-            return await _run_sync_cycle_locked(
-                session_factory, git_settings, service_settings
-            )
-        except Exception as e:
-            async with session_factory() as session:
-                await set_service_metadata(
-                    session, GIT_SYNC_LAST_ERROR_KEY, str(e)[:2000]
-                )
-                await set_service_metadata(
-                    session, GIT_SYNC_LAST_ERROR_AT_KEY, utcnow().isoformat()
-                )
-                await session.commit()
-            raise
-        finally:
-            _sync_started_at = None
+    """Run one full pull -> import -> export -> push cycle for one org.
+
+    Takes the org's lease first. Replicas share the database but not a
+    process, so an in-process lock can't keep two pods -- or the periodic loop
+    on one and a manual trigger on another -- from cloning and pushing the
+    same repo at once. `skipped` means another cycle holds the lease; it picks
+    up everything this one would have.
+    """
+    started_at = utcnow()
+    if not await _acquire_sync_lease(
+        session_factory, org_id, started_at, _lease_ttl(git_settings)
+    ):
+        return SyncCycleResult(head=None, skipped=True)
+    try:
+        return await _run_sync_cycle_leased(
+            session_factory, org_id, git_settings, service_settings
+        )
+    except Exception as e:
+        async with session_factory() as session:
+            org_config = await get_or_create_org_config(session, org_id)
+            org_config.last_error = str(e)[:2000]
+            org_config.last_error_at = utcnow()
+            # Only auth failures, which won't clear on the next tick, build the
+            # streak behind `_is_due`'s backoff and `_cycle`'s quiet logging. A
+            # transient one (outage, timeout) resets it, so the org is back on
+            # its plain interval as soon as the provider recovers.
+            if isinstance(e, GitAuthError):
+                org_config.consecutive_auth_failures = (
+                    org_config.consecutive_auth_failures or 0
+                ) + 1
+            else:
+                org_config.consecutive_auth_failures = 0
+            await session.commit()
+        raise
+    finally:
+        await _release_sync_lease(session_factory, org_id, started_at)
 
 
-async def _run_sync_cycle_locked(
+async def _run_sync_cycle_leased(
     session_factory: async_sessionmaker[AsyncSession],
+    org_id: uuid.UUID,
     git_settings: GitSyncSettings,
     service_settings: ServiceSettings,
 ) -> SyncCycleResult:
-    workdir = _resolve_workdir(git_settings, service_settings)
+    workdir = _resolve_workdir(git_settings, service_settings, org_id)
     timeout = git_settings.git_sync_git_timeout_seconds
     token = git_settings.git_sync_token
     branch = git_settings.git_sync_branch.strip()
     encryption_key = git_settings.git_sync_encryption_key
+    keep_activation_local = git_settings.git_sync_keep_activation_local
 
     # Re-validated here, not only at the API boundary, since this also covers a
     # misconfigured AUTOMATION_GIT_SYNC_PATH and `sync_root` is what the export
-    # rmtree's per automation. Raising leaves the reason in
-    # `git_sync_last_error` instead of deleting host directories that happen to
-    # share a name with an automation slug.
+    # rmtree's per automation. Raising leaves the reason in the org's
+    # `last_error` instead of deleting host directories that happen to share a
+    # name with an automation slug.
     sync_path = normalize_git_sync_path(git_settings.git_sync_path)
     sync_root = workdir / sync_path
     if not sync_root.resolve().is_relative_to(workdir.resolve()):
@@ -989,19 +1405,25 @@ async def _run_sync_cycle_locked(
     # single-writer lock for the whole transaction, and a push can take up to
     # git_sync_git_timeout_seconds.
     async with session_factory() as session:
-        last_commit = await get_service_metadata(session, GIT_SYNC_LAST_COMMIT_KEY)
+        # Imports, updates and deletes from the repo are audited as Git sync.
+        set_audit_actor(session, GIT_SYNC_ACTOR)
+        org_config = await get_or_create_org_config(session, org_id)
+        last_commit = org_config.last_synced_commit
+        owner = _import_owner(org_config)
 
         # Before the import: a path change leaves the new sync_root empty, and
         # the import's "directory disappeared" branch would read that as every
         # automation having been deleted in git.
-        last_path = await get_service_metadata(session, GIT_SYNC_LAST_PATH_KEY)
+        last_path = org_config.last_synced_path
         if last_path is not None and last_path != sync_path:
-            await _handle_path_change(session, workdir, last_path, sync_path)
-        await set_service_metadata(session, GIT_SYNC_LAST_PATH_KEY, sync_path)
+            await _handle_path_change(session, org_id, workdir, last_path, sync_path)
+        org_config.last_synced_path = sync_path
 
         if head is not None and head != last_commit:
             await _import_from_git(
                 session,
+                org_id,
+                owner,
                 workdir,
                 sync_root,
                 sync_path,
@@ -1009,17 +1431,20 @@ async def _run_sync_cycle_locked(
                 head,
                 timeout,
                 encryption_key,
+                keep_activation_local,
                 result,
                 pending_storage_deletes,
             )
 
         # After the import, so automations that arrived from git this cycle
         # already have their state row and aren't re-created here.
-        await _backfill_missing_states(session)
+        await _backfill_missing_states(session, org_id)
 
         # Return value unused: the counters land on `result`, and the push must
         # run regardless of whether anything was exported (see below).
-        await _export_dirty_automations(session, sync_root, encryption_key, result)
+        await _export_dirty_automations(
+            session, org_id, sync_root, encryption_key, keep_activation_local, result
+        )
         await session.commit()
 
     # Only after the commit: the soft-deletes are durable, so removing the
@@ -1045,91 +1470,221 @@ async def _run_sync_cycle_locked(
 
     new_head = pushed or head
     async with session_factory() as session:
+        org_config = await get_or_create_org_config(session, org_id)
         if new_head:
-            await set_service_metadata(session, GIT_SYNC_LAST_COMMIT_KEY, new_head)
-        await set_service_metadata(
-            session, GIT_SYNC_LAST_RUN_AT_KEY, utcnow().isoformat()
-        )
+            org_config.last_synced_commit = new_head
+        org_config.last_run_at = utcnow()
         # Both halves, or the status endpoint reports a `last_error_at` with no
         # `last_error` to go with it.
-        await set_service_metadata(session, GIT_SYNC_LAST_ERROR_KEY, "")
-        await set_service_metadata(session, GIT_SYNC_LAST_ERROR_AT_KEY, "")
+        org_config.last_error = None
+        org_config.last_error_at = None
+        # A success clears the backoff: the next cycle runs at the normal
+        # interval again, which is what makes recovery automatic once a token
+        # or repo is fixed -- no manual re-enable.
+        org_config.consecutive_auth_failures = 0
         await session.commit()
 
     return result
+
+
+def _retry_backoff_seconds(
+    interval_seconds: int, consecutive_auth_failures: int, backoff_cap_seconds: float
+) -> float:
+    """The un-jittered wait an org owes before its next cycle.
+
+    Healthy it is the plain interval. After auth failures the wait grows
+    exponentially -- ``interval * 2**failures`` -- capped at
+    ``backoff_cap_seconds``, so a revoked token or deleted repo is re-probed at
+    most that often instead of every interval, and still self-heals on the next
+    capped probe after it is fixed. ``_is_due`` jitters this and floors it at
+    the interval.
+    """
+    if consecutive_auth_failures <= 0:
+        return float(interval_seconds)
+    # Bound the shift so `2**failures` can't overflow into an enormous float on
+    # a long-broken org; the cap makes anything past a handful of failures moot.
+    shift = min(consecutive_auth_failures, 30)
+    return min(float(interval_seconds * (2**shift)), backoff_cap_seconds)
+
+
+def _jitter_fraction(org_id: uuid.UUID, reference: datetime) -> float:
+    """A deterministic fraction in ``[0, 1)`` keyed on the org and its attempt.
+
+    Deterministic on purpose: ``_is_due`` is re-evaluated every tick across a
+    whole wait window, and fresh randomness each tick would let any low roll
+    fire early, collapsing the wait toward zero. Keying on ``org_id`` spreads
+    different orgs apart; keying on the attempt time re-rolls the offset each
+    round so a herd doesn't stay phase-locked.
+    """
+    seed = f"{org_id}:{reference.timestamp():.0f}".encode()
+    digest = hashlib.blake2b(seed, digest_size=8).digest()
+    return int.from_bytes(digest, "big") / (1 << 64)
+
+
+def _is_due(
+    org_config: AutomationGitSyncOrgConfig,
+    interval_seconds: int,
+    now: datetime,
+    backoff_cap_seconds: float,
+) -> bool:
+    """Whether the org's (backed-off, jittered) wait has elapsed since its last
+    cycle.
+
+    A failed cycle counts as an attempt too: a repo that is down waits out the
+    interval like a healthy one instead of being retried every tick. After
+    repeated auth failures the wait grows exponentially (see
+    ``_retry_backoff_seconds``) so a persistently broken repo is probed ever
+    less often, up to ``backoff_cap_seconds``.
+
+    While backing off, the wait carries equal jitter -- a deterministic offset
+    in ``[0.5, 1.0)`` of the ceiling -- so orgs knocked out together (a mass
+    token expiry) don't all hit the cap boundary on the same tick and retry as
+    a synchronized herd. The result is floored at the interval: backing off
+    must never retry a failing org sooner than a healthy one, which a cap
+    below the interval (an hourly or daily sync) would otherwise do. Healthy
+    orgs are not jittered -- their independent ``last_run_at`` keeps them apart.
+    """
+    attempts = [
+        ensure_utc(at)
+        for at in (org_config.last_run_at, org_config.last_error_at)
+        if at is not None
+    ]
+    if not attempts:
+        return True
+    last_attempt = max(attempts)
+    failures = org_config.consecutive_auth_failures or 0
+    wait = _retry_backoff_seconds(interval_seconds, failures, backoff_cap_seconds)
+    if failures > 0:
+        wait *= 0.5 + 0.5 * _jitter_fraction(org_config.org_id, last_attempt)
+        wait = max(wait, float(interval_seconds))
+    return now - last_attempt >= timedelta(seconds=wait)
 
 
 async def git_sync_loop(
     session_factory: async_sessionmaker[AsyncSession],
     shutdown_event: asyncio.Event | None = None,
 ) -> None:
-    """Background loop: periodically syncs automations with the git repo.
+    """Background loop: periodically syncs each configured org with its repo.
 
-    Started by app.py only when `is_git_sync_supported()`. Each cycle
-    re-resolves the runtime config overrides and no-ops -- without dying -- if
-    they have paused sync or no repo is configured yet.
+    Started unconditionally by app.py. Every tick re-reads each org's runtime
+    config and runs a cycle for the orgs that are enabled, have a positive
+    interval and are due; the rest idle without dying. In local mode the one
+    local org may be configured from env alone, so its row is created here.
 
-    Runs even while sync is manual-only (interval 0), idling and re-reading the
-    interval every `_IDLE_POLL_SECONDS` so a positive one takes effect without
-    a restart. It never syncs while the interval is 0.
+    Ticks every `_IDLE_POLL_SECONDS` instead of sleeping an org's interval:
+    intervals are per org and set from the UI, and a short tick is what lets a
+    newly-set one take effect without a restart. An org never syncs while its
+    interval is 0 (manual-only).
     """
-    config = get_config()
-    git_settings = config.git_sync
-    service_settings = config.service
+    service_settings = get_config().service
 
     logger.info(
-        "Git sync loop started (repo=%s branch=%s path=%s); interval is set "
-        "from the UI, 0 means manual-only",
-        git_settings.git_sync_repo_url,
-        git_settings.git_sync_branch,
-        git_settings.git_sync_path,
+        "Git sync loop started; each org's interval is set from the UI, "
+        "0 means manual-only"
     )
 
     async def _next_interval() -> float:
-        """How long to sleep before the next tick.
-
-        While manual-only there is nothing to wait for, so fall back to a short
-        idle poll -- that is what lets a newly-set interval take effect.
-        """
-        async with session_factory() as session:
-            interval = await resolve_effective_sync_interval_seconds(session)
-        return float(interval) if interval > 0 else float(_IDLE_POLL_SECONDS)
+        return float(_IDLE_POLL_SECONDS)
 
     async def _cycle() -> None:
+        now = utcnow()
+        # (org_id, effective settings, auth-failure streak before this cycle).
+        # The streak decides how loud a fresh auth failure is logged below.
+        due: list[tuple[uuid.UUID, GitSyncSettings, int]] = []
         async with session_factory() as session:
-            effective = await resolve_effective_git_sync_settings(session, git_settings)
-            interval = await resolve_effective_sync_interval_seconds(session)
-        if not (service_settings.is_local_mode and effective.enabled):
-            logger.debug("Git sync paused via runtime config; skipping this cycle")
-            return
-        if interval <= 0:
-            logger.debug("Git sync is manual-only; skipping this automatic cycle")
-            return
-
-        result = await run_sync_cycle(session_factory, effective, service_settings)
-        if any(
-            (
-                result.imported,
-                result.exported,
-                result.deleted_in_db,
-                result.deleted_in_git,
+            if service_settings.is_local_mode:
+                await get_or_create_org_config(session, _get_local_user().org_id)
+                await session.commit()
+            rows = (
+                (await session.execute(select(AutomationGitSyncOrgConfig)))
+                .scalars()
+                .all()
             )
-        ):
-            logger.info(
-                "Git sync cycle complete: imported=%d exported=%d "
-                "deleted_in_db=%d deleted_in_git=%d pushed=%s",
-                result.imported,
-                result.exported,
-                result.deleted_in_db,
-                result.deleted_in_git,
-                result.pushed_commit,
-            )
+            for org_config in rows:
+                effective = effective_settings_for(org_config)
+                interval = effective_interval_for(org_config)
+                if not effective.enabled:
+                    logger.debug(
+                        "Git sync for org %s is paused or unconfigured; skipping",
+                        org_config.org_id,
+                    )
+                    continue
+                if interval <= 0:
+                    logger.debug(
+                        "Git sync for org %s is manual-only; skipping this "
+                        "automatic cycle",
+                        org_config.org_id,
+                    )
+                    continue
+                if _is_due(
+                    org_config,
+                    interval,
+                    now,
+                    effective.git_sync_failure_backoff_cap_seconds,
+                ):
+                    due.append(
+                        (
+                            org_config.org_id,
+                            effective,
+                            org_config.consecutive_auth_failures or 0,
+                        )
+                    )
 
-    def _on_error(e: Exception) -> None:
-        if isinstance(e, GitSyncError):
-            logger.exception("Git sync cycle failed")
-        else:
-            logger.exception("Unexpected error in git sync cycle")
+        # One org's failure must not stop the others, so each gets its own
+        # try: `run_periodic_loop` only guards the tick as a whole.
+        for org_id, effective, prior_auth_failures in due:
+            try:
+                result = await run_sync_cycle(
+                    session_factory, org_id, effective, service_settings
+                )
+            except GitAuthError:
+                # Auth failures are persistent (revoked token, repo gone). Log
+                # the full traceback for the first few, then -- once past the
+                # threshold -- one WARNING per cycle instead, so a permanently
+                # broken repo stops flooding the logs while still being visible.
+                threshold = effective.git_sync_auth_failure_backoff_threshold
+                if threshold > 0 and prior_auth_failures + 1 >= threshold:
+                    logger.warning(
+                        "Git sync for org %s keeps failing authentication "
+                        "(%d consecutive); backing off and suppressing the "
+                        "traceback until its token or repo recovers",
+                        org_id,
+                        prior_auth_failures + 1,
+                    )
+                else:
+                    logger.exception("Git sync cycle failed for org %s (auth)", org_id)
+                continue
+            except GitSyncError:
+                logger.exception("Git sync cycle failed for org %s", org_id)
+                continue
+            except Exception:
+                logger.exception(
+                    "Unexpected error in git sync cycle for org %s", org_id
+                )
+                continue
+            if result.skipped:
+                logger.debug(
+                    "Git sync cycle for org %s skipped: another cycle holds the lease",
+                    org_id,
+                )
+            elif any(
+                (
+                    result.imported,
+                    result.exported,
+                    result.deleted_in_db,
+                    result.deleted_in_git,
+                )
+            ):
+                logger.info(
+                    "Git sync cycle complete for org %s: imported=%d exported=%d "
+                    "deleted_in_db=%d deleted_in_git=%d pushed=%s",
+                    org_id,
+                    result.imported,
+                    result.exported,
+                    result.deleted_in_db,
+                    result.deleted_in_git,
+                    result.pushed_commit,
+                )
 
     await run_periodic_loop(
         _cycle,
@@ -1137,5 +1692,4 @@ async def git_sync_loop(
         shutdown_event=shutdown_event,
         logger=logger,
         name="Git sync",
-        on_error=_on_error,
     )

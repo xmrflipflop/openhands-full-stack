@@ -2,39 +2,66 @@
 
 import json
 import logging
-import re
 import uuid
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError
 from typing import Any
 
 import httpx
 from fastapi import Request
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from openhands.automation import __version__
 from openhands.automation.auth import AuthenticatedUser
 from openhands.automation.config import get_config
 from openhands.automation.middleware import (
     TelemetryRequestContext,
     build_telemetry_request_context,
 )
-from openhands.automation.models import Automation, AutomationRun
+from openhands.automation.models import (
+    Automation,
+    AutomationRun,
+    AutomationRunAsKind,
+)
 from openhands.automation.utils.service_metadata import (
     get_service_metadata,
     set_service_metadata,
 )
 from openhands.automation.utils.time import ensure_utc
-from openhands.automation.utils.version import get_server_version_info
+from openhands.automation.utils.version import (
+    ServerVersionInfo,
+    get_sdk_version,
+    get_server_version_info,
+)
 
 
 logger = logging.getLogger("automation.telemetry")
+_telemetry_http_client: httpx.AsyncClient | None = None
 AUTOMATION_BACKEND_ID_PROPERTY = "automation_backend_id"
 FRONTEND_DISTINCT_ID_PROPERTY = "frontend_distinct_id"
 POSTHOG_CAPTURE_PATH = "/capture/"
 TELEMETRY_CONSENT_METADATA_KEY = "posthog_frontend_consent_by_distinct_id"
 TELEMETRY_CONSENT_ANONYMOUS_ID = "__anonymous__"
 
-API_EVENT_PREFIX = "automation_api"
 TELEMETRY_BACKEND_DISTINCT_ID_KEY = "posthog_backend_distinct_id"
+
+
+def get_telemetry_http_client() -> httpx.AsyncClient:
+    """Return the process-wide client used for PostHog capture requests."""
+    global _telemetry_http_client
+    if _telemetry_http_client is None:
+        _telemetry_http_client = httpx.AsyncClient(timeout=2.0)
+    return _telemetry_http_client
+
+
+async def close_telemetry_http_client() -> None:
+    """Close the shared telemetry client and clear it for future lifespans."""
+    global _telemetry_http_client
+    client = _telemetry_http_client
+    _telemetry_http_client = None
+    if client is not None:
+        await client.aclose()
 
 
 async def _get_or_create_backend_distinct_id(session: AsyncSession) -> str:
@@ -191,61 +218,6 @@ def get_request_authenticated_user(request: Request) -> AuthenticatedUser | None
     return user if isinstance(user, AuthenticatedUser) else None
 
 
-def _clean_event_suffix(value: str | None) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", value or "unknown").strip("_")
-    return cleaned.lower() or "unknown"
-
-
-def _route_template(request: Request) -> str:
-    route = request.scope.get("route")
-    route_path = getattr(route, "path", None)
-    if isinstance(route_path, str) and route_path:
-        return route_path
-    return request.url.path
-
-
-def _route_operation(request: Request) -> str:
-    endpoint = request.scope.get("endpoint")
-    endpoint_name = getattr(endpoint, "__name__", None)
-    if isinstance(endpoint_name, str) and endpoint_name:
-        return endpoint_name
-    route = request.scope.get("route")
-    route_name = getattr(route, "name", None)
-    return route_name if isinstance(route_name, str) else "unknown"
-
-
-def should_capture_api_route(request: Request) -> bool:
-    path = request.url.path
-    settings = get_config().service
-    base_path = settings.base_path.rstrip("/")
-
-    return path.startswith(f"{base_path}/v1")
-
-
-async def capture_api_route_event(
-    request: Request,
-    *,
-    status_code: int,
-    duration_ms: int,
-    exception_type: str | None = None,
-) -> None:
-    operation = _clean_event_suffix(_route_operation(request))
-    await capture_automation_event(
-        f"{API_EVENT_PREFIX}_{operation}",
-        request=request,
-        user=get_request_authenticated_user(request),
-        properties={
-            "http_method": request.method,
-            "route_path": _route_template(request),
-            "route_operation": operation,
-            "status_code": status_code,
-            "success": status_code < 400,
-            "duration_ms": duration_ms,
-            **({"exception_type": exception_type} if exception_type else {}),
-        },
-    )
-
-
 def _trigger_type(automation: Automation | None) -> str | None:
     trigger = automation.trigger if automation is not None else None
     if isinstance(trigger, dict):
@@ -295,6 +267,73 @@ def _resolve_distinct_id(
     )
 
 
+def _failure_kind_from_error_detail(error_detail: str | None) -> str | None:
+    """Coarse, non-identifying failure category derived from stored prefixes.
+
+    ``error_detail`` itself is free text and must never reach telemetry; only
+    the closed set of prefixes this service writes is mapped.
+    """
+    if not error_detail:
+        return None
+    if error_detail.startswith("Timed out: verification failed"):
+        return "verification_failed"
+    if error_detail.startswith("Timed out:"):
+        return "timeout"
+    if error_detail.startswith("Cancelled"):
+        return "cancelled"
+    if error_detail.startswith("Failed to get execution context"):
+        return "dispatch_error"
+    return "execution_error"
+
+
+# Failure events must stay categorizable even when a caller stored no error
+# text, so terminal failure captures fall back to these bounded values.
+# Stage names reuse the vocabulary record_first_run_outcome already records.
+_FAILURE_STAGE_BY_TRIGGER_SOURCE = {
+    "callback": "execution",
+    "dispatcher": "dispatch",
+    "watchdog": "watchdog",
+}
+_FAILURE_EVENTS = frozenset({"automation_run_failed", "automation_run_dispatch_failed"})
+
+
+def _ensure_failure_properties(event: str, properties: dict[str, Any]) -> None:
+    """Guarantee bounded failure_stage/failure_kind on failure events.
+
+    Explicit caller properties always win; raw error text is never copied.
+    """
+    if event not in _FAILURE_EVENTS:
+        return
+    stage = properties.get("failure_stage")
+    if not stage:
+        trigger_source = properties.get("trigger_source")
+        stage = (
+            _FAILURE_STAGE_BY_TRIGGER_SOURCE.get(trigger_source)
+            if isinstance(trigger_source, str)
+            else None
+        )
+        if stage is not None:
+            properties["failure_stage"] = stage
+    if not properties.get("failure_kind"):
+        properties["failure_kind"] = (
+            "dispatch_error" if stage == "dispatch" else "execution_error"
+        )
+
+
+@lru_cache(maxsize=1)
+def _installed_sdk_version() -> str:
+    # Only successful lookups are cached: lru_cache does not memoize exceptions.
+    return get_sdk_version()
+
+
+def _server_version_properties() -> ServerVersionInfo:
+    try:
+        sdk_version = _installed_sdk_version()
+    except PackageNotFoundError:
+        return get_server_version_info(missing_sdk_version="unknown")
+    return {"package_version": __version__, "sdk_version": sdk_version}
+
+
 def _base_properties(
     *,
     request_context: TelemetryRequestContext,
@@ -304,10 +343,16 @@ def _base_properties(
     backend_distinct_id: str,
 ) -> dict[str, Any]:
     settings = get_config().service
+    # A self-hosted (OHE) deployment runs in cloud mode but is not remote; the
+    # override labels its events correctly.
+    deployment_mode = settings.telemetry_deployment_mode or (
+        "local" if settings.is_local_mode else "cloud"
+    )
     properties: dict[str, Any] = {
-        "deployment_mode": "local" if settings.is_local_mode else "cloud",
+        "deployment_mode": deployment_mode,
+        "deployment_kind": "remote" if deployment_mode == "cloud" else "local",
         "automation_service": "openhands_automation",
-        **get_server_version_info(missing_sdk_version="unknown"),
+        **_server_version_properties(),
     }
 
     properties[AUTOMATION_BACKEND_ID_PROPERTY] = backend_distinct_id
@@ -324,6 +369,10 @@ def _base_properties(
             {
                 "automation_id": str(automation.id),
                 "automation_enabled": automation.enabled,
+                # None on a row not flushed yet: the column default is not applied.
+                "run_as_kind": (
+                    automation.run_as_kind or AutomationRunAsKind.USER
+                ).value,
                 "trigger_type": _trigger_type(automation),
                 "timeout_seconds": automation.timeout,
             }
@@ -354,6 +403,9 @@ def _base_properties(
                 "has_conversation_id": bool(run.conversation_id),
             }
         )
+        failure_kind = _failure_kind_from_error_detail(run.error_detail)
+        if failure_kind is not None:
+            properties["failure_kind"] = failure_kind
         properties.setdefault("automation_id", str(run.automation_id))
         if run.started_at and run.completed_at:
             duration_ms = int(
@@ -364,6 +416,43 @@ def _base_properties(
             )
             properties["duration_ms"] = duration_ms
 
+    return properties
+
+
+def automation_created_event() -> str:
+    """Name of the automation-created event on this deployment.
+
+    Self-hosted Enterprise reports it as ``ohe_automation_created`` (OHE-3657);
+    every other deployment keeps ``automation_created``.
+    """
+    if get_config().service.telemetry_deployment_mode == "self_hosted":
+        return "ohe_automation_created"
+    return "automation_created"
+
+
+async def automation_created_properties(
+    session: AsyncSession, automation: Automation
+) -> dict[str, Any]:
+    """Properties every ``automation_created`` capture carries.
+
+    ``is_first_automation_in_org`` is true when no other automation row exists
+    in the organization, so the first creation marks activation (OHE-3657).
+    Never raises: a failed count leaves the flag out rather than failing the
+    request.
+    """
+    properties: dict[str, Any] = {"automation_name": automation.name}
+    try:
+        others = await session.scalar(
+            select(func.count())
+            .select_from(Automation)
+            .where(
+                Automation.org_id == automation.org_id,
+                Automation.id != automation.id,
+            )
+        )
+        properties["is_first_automation_in_org"] = (others or 0) == 0
+    except Exception:
+        logger.debug("Failed to count automations for telemetry", exc_info=True)
     return properties
 
 
@@ -409,7 +498,7 @@ async def _capture_automation_event(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     settings = get_config().service
-    if not settings.posthog_api_key:
+    if not settings.posthog_enabled or not settings.posthog_api_key:
         return
 
     context = (
@@ -451,6 +540,7 @@ async def _capture_automation_event(
     )
     if properties:
         event_properties.update(properties)
+    _ensure_failure_properties(event, event_properties)
 
     payload = {
         "api_key": settings.posthog_api_key,
@@ -465,9 +555,8 @@ async def _capture_automation_event(
         "properties": event_properties,
     }
 
-    async with httpx.AsyncClient(timeout=2.0) as client:
-        response = await client.post(
-            f"{settings.posthog_host.rstrip('/')}{POSTHOG_CAPTURE_PATH}",
-            json=payload,
-        )
-        response.raise_for_status()
+    response = await get_telemetry_http_client().post(
+        f"{settings.posthog_host.rstrip('/')}{POSTHOG_CAPTURE_PATH}",
+        json=payload,
+    )
+    response.raise_for_status()
