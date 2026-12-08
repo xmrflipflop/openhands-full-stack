@@ -3,6 +3,7 @@
 import json
 import re
 import uuid
+import warnings
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal
 
@@ -18,16 +19,43 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
+from openhands.automation.acknowledgements import DEFAULT_ACKNOWLEDGEMENT
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
+from openhands.automation.models import (
+    AutomationRunAsKind,
+    AutomationState,
+    AutomationVisibility,
+)
+from openhands.automation.observability_associations import (
+    validate_observability_associations as validate_observability_association_exprs,
+)
+from openhands.automation.outcome_parsers import (
+    OutcomeParserDefinition,
+    validate_outcome_parsers,
+)
+from openhands.automation.outcome_shapes import TableColumn, check_table_columns
+from openhands.automation.outcome_values import (
+    MAX_OUTCOME_KEYS,
+    OutcomeGrain,
+    OutcomeSemantics,
+    OutcomeShape,
+    OutcomeValueType,
+    validate_outcome_key,
+)
 from openhands.automation.providers import (
     DEFAULT_VERIFIER,
     is_builtin_source,
     reserved_sources,
     verifier_schemes,
 )
+from openhands.automation.tags import normalize_tags
 from openhands.automation.utils.cron import (
     validate_cron_schedule as validate_cron_schedule_value,
     validate_timezone_name,
+)
+from openhands.automation.utils.state import (
+    automation_state_enabled,
+    parse_automation_enabled,
 )
 from openhands.automation.utils.time import UtcDatetime
 from openhands.automation.utils.timeout import (
@@ -35,6 +63,7 @@ from openhands.automation.utils.timeout import (
     validate_automation_timeout,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.workspace import RepoSource
 
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
@@ -202,7 +231,10 @@ class EventTrigger(BaseModel):
     type: Literal["event"] = "event"
     source: str = Field(
         ...,
-        description="Event source: 'github' or custom webhook source name",
+        description=(
+            "Event source: a built-in source such as 'github' or 'azure_devops', "
+            "or a custom webhook source name"
+        ),
     )
     on: str | list[str] = Field(
         ...,
@@ -335,6 +367,68 @@ class RunStatus(StrEnum):
     SKIPPED = "SKIPPED"
 
 
+type PublicAutomationState = Literal[AutomationState.ACTIVE, AutomationState.INACTIVE]
+
+
+DraftEndpoint = Literal["/v1", "/v1/preset/prompt", "/v1/preset/plugin"]
+
+
+def normalize_automation_state_enabled(data: Any) -> Any:
+    """Keep automation state and enabled compatible in request bodies.
+
+    Emits a DeprecationWarning when ``enabled`` is explicitly provided —
+    callers should migrate to ``state``.
+    """
+    if not isinstance(data, dict):
+        return data
+    if "enabled" in data:
+        warnings.warn(
+            "The 'enabled' field is deprecated; use 'state' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    state_value = data.get("state")
+    if state_value is None:
+        return data
+    try:
+        expected_enabled = automation_state_enabled(state_value)
+    except ValueError:
+        return data
+    if "enabled" in data:
+        enabled = parse_automation_enabled(data["enabled"])
+        if enabled is not None and enabled != expected_enabled:
+            raise ValueError("enabled must be true only when state is ACTIVE")
+    data = dict(data)
+    data["enabled"] = expected_enabled
+    return data
+
+
+PUBLIC_DRAFT_STATE_ERROR: Final[str] = (
+    "state=DRAFT is reserved for automation draft test artifacts. "
+    "Use the /v1/drafts API endpoints to create drafts."
+)
+
+
+def reject_public_draft_state(state: Any) -> Any:
+    if state in (AutomationState.DRAFT, AutomationState.DRAFT.value):
+        raise ValueError(PUBLIC_DRAFT_STATE_ERROR)
+    return state
+
+
+def reject_explicit_null(value: Any, info: ValidationInfo) -> Any:
+    """Refuse an explicit ``null`` for a PATCH field backed by a NOT NULL column.
+
+    Field validators run only for fields the client sent, so omitting the
+    field still means "leave it unchanged"; sending ``null`` is a 422 instead
+    of a constraint failure at commit.
+    """
+    if value is None:
+        raise ValueError(
+            f"{info.field_name} cannot be null; omit it to leave it unchanged"
+        )
+    return value
+
+
 def validate_command_string(
     v: str | None, field_name: str, *, allow_none: bool = True
 ) -> str | None:
@@ -390,8 +484,13 @@ class TemplateProvenance(BaseModel):
     id: str = Field(
         ...,
         min_length=1,
-        max_length=100,
-        description="Identifier of the extension template (catalog entry id).",
+        max_length=255,
+        description=(
+            "Identifier of the extension template (catalog entry id). "
+            "Plugin-spec installs use a composite id "
+            "``plugin-spec:<source>/<repo_path>/<ref>`` which can exceed 100 "
+            "chars for deeply nested plugin paths or long branch names."
+        ),
     )
     version: str = Field(
         ...,
@@ -419,11 +518,101 @@ class TemplateProvenance(BaseModel):
 
 # --- Requests ---
 
+TAGS_DESCRIPTION: Final[str] = (
+    "Labels for grouping and filtering automations, e.g. 'software-factory'. "
+    "Each is trimmed, lowercased, and has whitespace replaced by '-'; at most "
+    "10 tags of up to 50 characters."
+)
+
+
+RUN_AS_USER_ID_DESCRIPTION = (
+    "Run the automation as this service account of the organization instead "
+    "of as the caller. Requires manage_automations. Its runs use the service "
+    "account's API key, and its upload moves to the service account. "
+    "Omitted: it runs as the caller."
+)
+
+
+VISIBILITY_DESCRIPTION = (
+    "Who in the organization can see the automation: 'organization' (every "
+    "member) or 'private' (the person it runs as, and holders of "
+    "manage_automations). An automation that runs as a service account is "
+    "always 'organization'."
+)
+
+PRIVATE_SERVICE_ACCOUNT_ERROR = (
+    "An automation that runs as a service account cannot be private"
+)
+
+
+def reject_private_service_account(
+    value: AutomationVisibility, info: ValidationInfo
+) -> AutomationVisibility:
+    """Refuse ``private`` for an automation created to run as a service account.
+
+    ``run_as_user_id`` is read from the fields validated so far, so each create
+    schema declares it before ``visibility``.
+    """
+    if value == AutomationVisibility.PRIVATE and info.data.get("run_as_user_id"):
+        raise ValueError(PRIVATE_SERVICE_ACCOUNT_ERROR)
+    return value
+
+
+FACTORY_ID_DESCRIPTION = (
+    "Factory to create the automation in. Requires manage_automations "
+    "(members get 403); an unknown or other-org factory returns 404."
+)
+
+
+CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR = (
+    "keep_alive cannot be false when destination is "
+    "'continue_conversation': deleting the sandbox would destroy "
+    "the conversation the next event continues"
+)
+
+
+def continue_conversation_keep_alive(
+    trigger: Trigger | dict[str, Any] | None, keep_alive: bool | None
+) -> bool | None:
+    """Return the `keep_alive` an automation with `trigger` must store.
+
+    A continued conversation outlives its run, so its sandbox must too: an
+    event trigger with `destination: continue_conversation` forces `keep_alive`
+    to true and refuses false with `ValueError`. Every other trigger keeps the
+    requested value. Every create and update path applies this one rule, so the
+    cleanup paths can check `keep_alive` alone. `trigger` is a parsed trigger
+    or its stored dict form.
+    """
+    if isinstance(trigger, EventTrigger):
+        destination: Any = trigger.destination
+    elif isinstance(trigger, dict):
+        destination = trigger.get("destination")
+    else:
+        destination = None
+    if destination != "continue_conversation":
+        return keep_alive
+    if keep_alive is False:
+        raise ValueError(CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR)
+    return True
+
 
 class CreateAutomationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None, description=RUN_AS_USER_ID_DESCRIPTION
+    )
+    visibility: AutomationVisibility = Field(
+        default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
+    )
+
+    agent_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description="Agent profile selected for this automation.",
+    )
+
     name: str = Field(..., min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=2000)
     model: str | None = Field(
         default=None,
         min_length=1,
@@ -438,12 +627,30 @@ class CreateAutomationRequest(BaseModel):
     trigger: Trigger = Field(
         ..., description="Trigger configuration (cron or event-based)"
     )
+    observability_associations: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "High-cardinality observability metadata to attach to event run "
+            "traces. Keys are metadata names and values are JMESPath expressions "
+            "evaluated against the incoming event payload."
+        ),
+    )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
+    tags: list[str] = Field(default_factory=list, description=TAGS_DESCRIPTION)
+    factory_id: uuid.UUID | None = Field(
+        default=None, description=FACTORY_ID_DESCRIPTION
+    )
     tarball_path: str = Field(
         ..., description="Path to SDK code tarball (e.g., S3 or GCS URL)"
     )
     setup_script_path: str | None = Field(
         default=None,
-        description="Relative path inside tarball to setup script (e.g., setup.sh)",
+        description=(
+            "Relative path inside the tarball to a setup script, run with bash "
+            "from the tarball root before the entrypoint. Defaults to setup.sh, "
+            "which is skipped when absent; any other path must exist or the "
+            "run fails."
+        ),
     )
     entrypoint: str = Field(
         ..., description='Command to execute the automation (e.g., "uv run script.py")'
@@ -460,6 +667,21 @@ class CreateAutomationRequest(BaseModel):
             "completion (or after post-run callbacks, when configured)."
         ),
     )
+    enabled: bool = Field(
+        default=True,
+        deprecated=True,
+        description=(
+            "Deprecated: use state instead. Backward-compatible active flag; "
+            "false creates INACTIVE. Will be removed in a future release."
+        ),
+    )
+    state: PublicAutomationState | None = Field(
+        default=None,
+        description=(
+            "Public automation lifecycle state. Use ACTIVE or INACTIVE; "
+            "drafts are managed through /v1/drafts."
+        ),
+    )
     template: TemplateProvenance | None = Field(
         default=None,
         description=(
@@ -469,12 +691,29 @@ class CreateAutomationRequest(BaseModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def validate_automation_state_enabled(cls, data: Any) -> Any:
+        return normalize_automation_state_enabled(data)
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def validate_public_state(cls, v: Any) -> Any:
+        return reject_public_draft_state(v)
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(
+        cls, v: AutomationVisibility, info: ValidationInfo
+    ) -> AutomationVisibility:
+        return reject_private_service_account(v, info)
+
     @field_validator("tarball_path")
     @classmethod
     def validate_tarball_path(cls, v: str) -> str:
         if not _TARBALL_SCHEME_RE.match(v):
             raise ValueError(
-                "tarball_path must start with s3://, gs://, http://, or https://"
+                "tarball_path must start with oh-internal://, s3://, gs://, or https://"
             )
         return v
 
@@ -490,6 +729,25 @@ class CreateAutomationRequest(BaseModel):
         assert result is not None  # satisfy type checker
         return result
 
+    @field_validator("observability_associations")
+    @classmethod
+    def validate_observability_associations(
+        cls, v: dict[str, str] | None
+    ) -> dict[str, str] | None:
+        return validate_observability_association_exprs(v)
+
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: list[str]) -> list[str]:
+        return normalize_tags(v)
+
     @field_validator("timeout")
     @classmethod
     def validate_timeout(cls, v: int | None) -> int | None:
@@ -503,19 +761,31 @@ class CreateAutomationRequest(BaseModel):
         alone, rather than every deletion site re-deriving that a run holding a
         subject is implicitly kept.
         """
-        trigger = self.trigger
-        if not isinstance(trigger, EventTrigger):
-            return self
-        if trigger.destination != "continue_conversation":
-            return self
-        if self.keep_alive is False:
-            raise ValueError(
-                "keep_alive cannot be false when destination is "
-                "'continue_conversation': deleting the sandbox would destroy "
-                "the conversation the next event continues"
-            )
-        self.keep_alive = True
+        self.keep_alive = continue_conversation_keep_alive(
+            self.trigger, self.keep_alive
+        )
         return self
+
+
+class UpdateAutomationPluginSource(BaseModel):
+    """Plugin source accepted by the generic automation PATCH endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str = Field(..., min_length=1)
+    ref: str | None = Field(default=None, min_length=1)
+    repo_path: str | None = Field(default=None, min_length=1)
+
+    @field_validator("repo_path")
+    @classmethod
+    def validate_repo_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if value.startswith("/") or "\\" in value:
+            raise ValueError("repo_path must be a relative POSIX path")
+        if ".." in value.split("/"):
+            raise ValueError("repo_path cannot contain '..'")
+        return value
 
 
 class UpdateAutomationRequest(BaseModel):
@@ -523,7 +793,33 @@ class UpdateAutomationRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    config: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Replace a plugin-spec automation's configuration, validated against "
+            "its manifest. Omit to preserve it; {} applies schema defaults. "
+            "Null is not allowed. The trigger is unchanged unless also supplied."
+        ),
+    )
+
+    plugin: UpdateAutomationPluginSource | None = Field(
+        default=None,
+        description=(
+            "Plugin source update for plugin-spec automations. The plugin manifest "
+            "owns runtime fields such as entrypoint, setup script, agent profile, "
+            "and LLM profile."
+        ),
+    )
+    agent_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description="Agent profile selected for this automation.",
+    )
+    visibility: AutomationVisibility | None = Field(
+        default=None, description=VISIBILITY_DESCRIPTION
+    )
+
     name: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=2000)
     model: str | None = Field(
         default=None,
         min_length=1,
@@ -536,8 +832,38 @@ class UpdateAutomationRequest(BaseModel):
     )
 
     prompt: str | None = Field(default=None, max_length=50000)
+    repos: list[RepoSource] | None = Field(
+        default=None,
+        description=(
+            "Repositories a prompt or plugin preset clones before it runs. Replaces "
+            "the whole list; an empty list or null removes them. Other automations "
+            "answer 422."
+        ),
+    )
     trigger: Trigger | None = Field(
         default=None, description="Trigger configuration (cron or event-based)"
+    )
+    observability_associations: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "High-cardinality observability metadata to attach to event run "
+            "traces. Keys are metadata names and values are JMESPath expressions "
+            "evaluated against the incoming event payload."
+        ),
+    )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
+    tags: list[str] | None = Field(
+        default=None,
+        description=f"{TAGS_DESCRIPTION} Replaces the whole list; [] clears it.",
+    )
+    factory_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Factory this automation belongs to. Null removes it from its "
+            "factory; omit to leave it unchanged. Changing it requires "
+            "manage_automations, even for the automation's creator; resending "
+            "the current value is not a change."
+        ),
     )
     tarball_path: str | None = Field(default=None)
     setup_script_path: str | None = Field(default=None)
@@ -547,16 +873,48 @@ class UpdateAutomationRequest(BaseModel):
         description=build_automation_timeout_description(include_default=False),
     )
     keep_alive: bool | None = Field(default=None)
-    enabled: bool | None = None
+    enabled: bool | None = Field(
+        default=None,
+        deprecated=True,
+        description=(
+            "Deprecated: use state instead. Will be removed in a future release."
+        ),
+    )
+    state: PublicAutomationState | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_automation_state_enabled(cls, data: Any) -> Any:
+        return normalize_automation_state_enabled(data)
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def validate_public_state(cls, v: Any) -> Any:
+        return reject_public_draft_state(v)
+
+    # state is NOT NULL too, but an explicit null there has always been a
+    # no-op (the handler skips it), so it is left out on purpose.
+    @field_validator(
+        "name", "trigger", "tarball_path", "entrypoint", "enabled", "visibility"
+    )
+    @classmethod
+    def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
+        return reject_explicit_null(v, info)
 
     @field_validator("tarball_path")
     @classmethod
     def validate_tarball_path(cls, v: str | None) -> str | None:
         if v is not None and not _TARBALL_SCHEME_RE.match(v):
             raise ValueError(
-                "tarball_path must start with s3://, gs://, http://, or https://"
+                "tarball_path must start with oh-internal://, s3://, gs://, or https://"
             )
         return v
+
+    @field_validator("repos", mode="before")
+    @classmethod
+    def normalize_repos(cls, v: Any) -> Any:
+        """Accept a single repository as well as a list, as the presets do."""
+        return [v] if isinstance(v, (str, dict)) else v
 
     @field_validator("setup_script_path")
     @classmethod
@@ -567,6 +925,29 @@ class UpdateAutomationRequest(BaseModel):
     @classmethod
     def validate_entrypoint(cls, v: str | None) -> str | None:
         return validate_command_string(v, "entrypoint")
+
+    @field_validator("observability_associations")
+    @classmethod
+    def validate_observability_associations(
+        cls, v: dict[str, str] | None
+    ) -> dict[str, str] | None:
+        return validate_observability_association_exprs(v)
+
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: list[str] | None) -> list[str]:
+        # Runs only when the field is sent; an explicit null would hit the
+        # NOT NULL column, so clearing is spelled [].
+        if v is None:
+            raise ValueError("tags cannot be null; send [] to clear them")
+        return normalize_tags(v)
 
     @field_validator("timeout")
     @classmethod
@@ -582,11 +963,18 @@ class WebhookConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    secret: str
+    secret: str = Field(repr=False)
     is_builtin: bool = False  # True for built-in OpenHands-forwarded sources
     event_key_expr: str = "type"  # JMESPath expression for extracting event key
     signature_header: str = "X-Hub-Signature-256"  # HTTP header for signature
     signature_scheme: str = DEFAULT_VERIFIER  # a verifier in providers.VERIFIERS
+    # HTTP header carrying the provider's own delivery id, or None when the
+    # source does not identify its deliveries. Built-in providers take it from
+    # their descriptor; a custom webhook takes it from its row.
+    event_id_header: str | None = None
+    event_id_expr: str | None = None
+    admission_expr: str | None = None
+    acknowledgement: str = DEFAULT_ACKNOWLEDGEMENT
 
 
 class EventResponse(BaseModel):
@@ -597,6 +985,13 @@ class EventResponse(BaseModel):
     runs_created: list[str]  # List of run IDs created
     # Conversations continued instead of starting a run.
     conversations_continued: list[str] = Field(default_factory=list)
+
+
+class TeamsMessageResponse(BaseModel):
+    """Fixed acknowledgement shown in the invoking Teams channel."""
+
+    type: Literal["message"] = "message"
+    text: str
 
 
 class EventDetectionRule(BaseModel):
@@ -612,6 +1007,9 @@ class RequestedEventTypesResponse(BaseModel):
     source: str
     event_types: list[str]
     event_detection_rules: list[EventDetectionRule] = Field(default_factory=list)
+    # Organizations with an enabled automation on the source, for forwarders
+    # that fan an event out to them. None for sources routed to a single org.
+    org_ids: list[str] | None = None
 
 
 # Valid source name pattern: lowercase alphanumeric with hyphens, 1-50 chars
@@ -633,6 +1031,16 @@ def _validate_signature_scheme(v: str) -> str:
         raise ValueError(
             f"Invalid signature_scheme '{v}'. Must be one of: "
             f"{', '.join(sorted(schemes))}"
+        )
+    return v
+
+
+def _validate_header_name(v: str) -> str:
+    """Validate an HTTP header name, shared by every configurable header."""
+    if not _HEADER_NAME_RE.match(v):
+        raise ValueError(
+            "Header must be alphanumeric with hyphens, 1-100 chars, "
+            "starting with a letter"
         )
     return v
 
@@ -684,16 +1092,56 @@ class CustomWebhookCreate(BaseModel):
             "reads the webhook-id and webhook-timestamp headers. 'slack_v0' is "
             "the Slack Events API scheme and also reads "
             "X-Slack-Request-Timestamp. The timestamped schemes reject "
-            "deliveries outside a 5-minute replay window."
+            "deliveries outside a 5-minute replay window. A slack_v0 webhook "
+            "answers Slack's URL verification handshake automatically. "
+            "'teams_hmac_sha256' "
+            "verifies a Teams-issued base64 token over the raw activity body; "
+            "it requires Authorization, teams_message acknowledgement, "
+            "admission_expr and event_id_expr. Teams replay protection is "
+            "retention-bound deduplication, without a timestamp freshness check."
         ),
+    )
+    event_id_header: str | None = Field(
+        default=None,
+        max_length=100,
+        description=(
+            "Optional HTTP header name carrying the provider's own delivery id, "
+            "used to drop redelivered events (e.g. 'X-GitHub-Delivery'). "
+            "Use either this header or event_id_expr. With neither configured, "
+            "events are recorded and routed, but never deduplicated."
+        ),
+    )
+    event_id_expr: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=500,
+        description=(
+            "JMESPath delivery ID from the verified body; excludes event_id_header"
+        ),
+    )
+    admission_expr: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2000,
+        description=(
+            "Source admission policy evaluated before storing or routing an event"
+        ),
+    )
+    acknowledgement: str | None = Field(
+        default=None,
+        max_length=50,
+        description="Named fixed response profile; unset preserves EventResponse",
     )
     webhook_secret: str | None = Field(
         default=None,
         min_length=8,
         max_length=255,
+        repr=False,
+        json_schema_extra={"writeOnly": True},
         description=(
-            "Optional signing secret. If not provided, one will be generated. "
-            "Use this when the external service provides a fixed secret."
+            "Signing secret; required for Teams and write-only when supplied. "
+            "Other schemes generate one if omitted. Use this when the "
+            "external service provides a fixed secret."
         ),
     )
 
@@ -737,11 +1185,25 @@ class CustomWebhookCreate(BaseModel):
     @classmethod
     def validate_signature_header(cls, v: str) -> str:
         """Validate HTTP header name format."""
-        if not _HEADER_NAME_RE.match(v):
-            raise ValueError(
-                "Header must be alphanumeric with hyphens, 1-100 chars, "
-                "starting with a letter"
-            )
+        return _validate_header_name(v)
+
+    @field_validator("event_id_header")
+    @classmethod
+    def validate_event_id_header(cls, v: str | None) -> str | None:
+        """Validate HTTP header name format if provided."""
+        if v is None:
+            return v
+        return _validate_header_name(v)
+
+    @field_validator("event_id_expr", "admission_expr")
+    @classmethod
+    def validate_payload_expression(cls, v: str | None) -> str | None:
+        if v is not None:
+            from openhands.automation.filter_eval import validate_payload_expression
+
+            valid, _ = validate_payload_expression(v)
+            if not valid or not v.strip():
+                raise ValueError("Invalid JMESPath expression")
         return v
 
 
@@ -754,7 +1216,29 @@ class CustomWebhookUpdate(BaseModel):
     event_key_expr: str | None = Field(default=None, max_length=500)
     signature_header: str | None = Field(default=None, max_length=100)
     signature_scheme: str | None = Field(default=None, max_length=50)
+    event_id_header: str | None = Field(default=None, max_length=100)
+    event_id_expr: str | None = Field(default=None, min_length=1, max_length=500)
+    admission_expr: str | None = Field(default=None, min_length=1, max_length=2000)
+    acknowledgement: str | None = Field(default=None, max_length=50)
+    webhook_secret: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=255,
+        repr=False,
+        json_schema_extra={"writeOnly": True},
+        description="Write-only replacement for a Teams-issued token",
+    )
     enabled: bool | None = None
+
+    @field_validator("event_id_expr", "admission_expr")
+    @classmethod
+    def validate_payload_expression(cls, v: str | None) -> str | None:
+        return CustomWebhookCreate.validate_payload_expression(v)
+
+    @field_validator("name", "event_key_expr", "signature_header", "enabled")
+    @classmethod
+    def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
+        return reject_explicit_null(v, info)
 
     @field_validator("signature_scheme")
     @classmethod
@@ -785,12 +1269,15 @@ class CustomWebhookUpdate(BaseModel):
         """Validate HTTP header name format if provided."""
         if v is None:
             return v
-        if not _HEADER_NAME_RE.match(v):
-            raise ValueError(
-                "Header must be alphanumeric with hyphens, 1-100 chars, "
-                "starting with a letter"
-            )
-        return v
+        return _validate_header_name(v)
+
+    @field_validator("event_id_header")
+    @classmethod
+    def validate_event_id_header(cls, v: str | None) -> str | None:
+        """Validate HTTP header name format if provided."""
+        if v is None:
+            return v
+        return _validate_header_name(v)
 
 
 class CustomWebhookResponse(BaseModel):
@@ -804,6 +1291,10 @@ class CustomWebhookResponse(BaseModel):
     event_key_expr: str
     signature_header: str
     signature_scheme: str
+    event_id_header: str | None = None
+    event_id_expr: str | None = None
+    admission_expr: str | None = None
+    acknowledgement: str = DEFAULT_ACKNOWLEDGEMENT
     enabled: bool
     created_at: UtcDatetime
     updated_at: UtcDatetime
@@ -862,21 +1353,38 @@ class TelemetryConsentResponse(BaseModel):
 
 
 class AutomationResponse(BaseModel):
+    agent_profile_id: uuid.UUID | None = None
     id: uuid.UUID
     user_id: uuid.UUID
+    run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
+    created_by_user_id: uuid.UUID
+    visibility: AutomationVisibility = AutomationVisibility.ORGANIZATION
     org_id: uuid.UUID
     model: str | None
 
     name: str
+    description: str | None = None
     prompt: str | None
     preset_metadata: dict | None = None
+    plugin_spec: dict | None = None
     trigger: dict
+    observability_associations: dict[str, str] | None = None
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
+    tags: list[str] = Field(default_factory=list)
+    factory_id: uuid.UUID | None = None
     tarball_path: str
     setup_script_path: str | None
     entrypoint: str
     timeout: int | None
     keep_alive: bool | None
-    enabled: bool
+    enabled: bool = Field(
+        deprecated=True,
+        description=(
+            "Deprecated: use state instead. Included for backward "
+            "compatibility; will be removed in a future release."
+        ),
+    )
+    state: AutomationState = AutomationState.ACTIVE
     disabled_reason: str | None = None
     disabled_detail: dict[str, Any] | None = None
     disabled_at: UtcDatetime | None = None
@@ -890,6 +1398,210 @@ class AutomationResponse(BaseModel):
 class AutomationListResponse(BaseModel):
     automations: list[AutomationResponse]
     total: int
+
+
+class OutcomeKeyDefinition(BaseModel):
+    """A registered outcome key. Grows by optional fields, never by reshaping."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    value_type: OutcomeValueType = Field(alias="type")
+    semantics: OutcomeSemantics = Field(
+        default="increment",
+        description=(
+            "increment: every fact counts, which is how keys worked before "
+            "semantics existed. total: a fact is the total for one period, and "
+            "the latest report for a period replaces earlier ones."
+        ),
+    )
+    grain: OutcomeGrain | None = Field(
+        default=None,
+        description="The period size of a total. Required for a total, and only then.",
+    )
+    shape: OutcomeShape | None = Field(
+        default=None,
+        description=(
+            "A named contract for the value of a json key. table.v1: a table "
+            "whose columns the key declares. Every write is checked against it."
+        ),
+    )
+    columns: list[TableColumn] | None = Field(
+        default=None,
+        description="The columns of a table.v1 key. Required for it, and only then.",
+    )
+
+    @model_validator(mode="after")
+    def check_semantics(self) -> "OutcomeKeyDefinition":
+        self._check_shape()
+        if self.semantics == "total":
+            if self.grain is None:
+                raise ValueError("A total needs a grain: hour, day, week or month")
+            if self.value_type != "number":
+                raise ValueError("A total must be a number")
+        elif self.grain is not None:
+            raise ValueError("grain applies only to a total")
+        return self
+
+    def _check_shape(self) -> None:
+        if self.shape is None:
+            if self.columns is not None:
+                raise ValueError("columns apply only to a key with a shape")
+            return
+        if self.value_type != "json":
+            raise ValueError("A shape applies only to a json key")
+        if self.semantics != "increment":
+            raise ValueError("A key with a shape must use increment semantics")
+        if self.columns is None:
+            raise ValueError("A table.v1 key needs columns")
+        check_table_columns(self.columns)
+
+
+class FactoryCreate(BaseModel):
+    """Request to create a factory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+
+    @field_validator("outcome_keys")
+    @classmethod
+    def validate_outcome_keys(
+        cls, value: dict[str, OutcomeKeyDefinition]
+    ) -> dict[str, OutcomeKeyDefinition]:
+        if len(value) > MAX_OUTCOME_KEYS:
+            raise ValueError(f"At most {MAX_OUTCOME_KEYS} outcome keys are allowed")
+        for key in value:
+            validate_outcome_key(key)
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+
+class FactoryUpdate(BaseModel):
+    """Request to rename a factory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+
+class FactoryResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+    automation_count: int = Field(
+        ..., description="Live (not soft-deleted) automations in this factory"
+    )
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+
+class FactoryListResponse(BaseModel):
+    factories: list[FactoryResponse]
+    total: int
+
+
+class FactoryLookupItem(BaseModel):
+    id: uuid.UUID
+    org_id: uuid.UUID
+
+
+class FactoryLookupResponse(BaseModel):
+    """The factory ids that exist, for Enterprise's service-key lookup."""
+
+    factories: list[FactoryLookupItem]
+
+
+class AutomationTagCount(BaseModel):
+    tag: str
+    count: int = Field(..., description="Live automations carrying this tag")
+
+
+class AutomationTagsResponse(BaseModel):
+    """The org's tags, most-used first, for a list filter."""
+
+    tags: list[AutomationTagCount]
+
+
+class UsageResponse(BaseModel):
+    """Totals across every organization, for the OpenHands server's usage report."""
+
+    automations: int = Field(
+        ..., description="Live (not soft-deleted) automations in every org"
+    )
+
+
+class CreateAutomationDraftRequest(BaseModel):
+    """Create a server-backed automation setup draft."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint: DraftEndpoint
+    draft: dict[str, Any] = Field(default_factory=dict)
+    name: str | None = Field(default=None, min_length=1, max_length=500)
+    source_automation_id: uuid.UUID | None = None
+
+
+class UpdateAutomationDraftRequest(BaseModel):
+    """Partially update a server-backed automation setup draft."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint: DraftEndpoint | None = None
+    draft: dict[str, Any] | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=500)
+
+
+class AutomationDraftResponse(BaseModel):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    org_id: uuid.UUID
+    endpoint: DraftEndpoint
+    name: str | None
+    draft: dict[str, Any] = Field(validation_alias="draft_body")
+    validation_errors: list[dict[str, Any]] | None = None
+    dispatchable: bool
+    source_automation_id: uuid.UUID | None = None
+    materialized_automation_id: uuid.UUID | None = None
+    last_test_run_id: uuid.UUID | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+
+class AutomationDraftListResponse(BaseModel):
+    drafts: list[AutomationDraftResponse]
+    total: int
+
+
+class DraftDispatchRequest(BaseModel):
+    """Optional body for dispatching a draft as a test run.
+
+    ``event_payload`` lets an authenticated user supply a synthetic webhook
+    payload for event-triggered draft automations, bypassing signature
+    verification — the caller is already authenticated, so the payload is
+    trusted as test input rather than a real delivery.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_payload: dict[str, Any] | None = None
 
 
 # --- Run schemas ---
@@ -942,15 +1654,21 @@ class AutomationRunResponse(BaseModel):
     id: uuid.UUID
     automation_id: uuid.UUID
     status: RunStatus
+    trigger_source: str | None = None
+    triggered_by_user_id: uuid.UUID | None = None
     error_detail: str | None
     status_detail: dict[str, Any] | None = None
     current_phase: str | None = None
+    # Set only while a run blocked by a transient limit waits to be retried.
+    deferred_until: UtcDatetime | None = None
     conversation_id: str | None
     cost: float | None = None
     timeout_at: UtcDatetime | None
     sandbox_id: str | None
     bash_command_id: str | None = None
+    observability_associations: dict[str, Any] | None = None
     run_metadata: dict[str, Any] | None = None
+    resolved_runtime: dict[str, Any] | None = None
     created_at: UtcDatetime
     started_at: UtcDatetime | None
     completed_at: UtcDatetime | None
@@ -966,6 +1684,47 @@ class AutomationRunListResponse(BaseModel):
     # Lifetime run counts by status, unaffected by pagination. Sparse: only
     # statuses with at least one run appear, so a missing key means zero.
     status_counts: dict[RunStatus, int] = Field(default_factory=dict)
+
+
+class ChangeRunAsRequest(BaseModel):
+    """Make an automation run as a service account, or as the caller."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    to: Literal["service", "self"]
+    service_account_id: uuid.UUID | None = Field(
+        default=None,
+        description="Required when `to` is `service`; not allowed otherwise.",
+    )
+
+    @model_validator(mode="after")
+    def _service_account_matches_target(self) -> "ChangeRunAsRequest":
+        if (self.to == "service") != (self.service_account_id is not None):
+            raise ValueError(
+                "service_account_id is required when to is 'service' and "
+                "not allowed when to is 'self'"
+            )
+        return self
+
+
+class AutomationChangeResponse(BaseModel):
+    """One audited change to an automation (field names only, no values)."""
+
+    id: uuid.UUID
+    actor_user_id: uuid.UUID | None
+    actor_kind: Literal["user", "service", "git_sync", "system"]
+    action: str
+    changed_fields: list[str]
+    created_at: UtcDatetime
+
+    model_config = {"from_attributes": True}
+
+
+class AutomationChangeListResponse(BaseModel):
+    """Response for listing an automation's changes."""
+
+    changes: list[AutomationChangeResponse]
+    total: int
 
 
 # --- Capability and Preflight Schemas ---
@@ -1024,11 +1783,26 @@ class CapabilitiesResponse(_SetupContractModel):
             "Event key patterns matched with the same wildcard syntax a "
             "trigger's 'on' field uses. Only sources publishing a known "
             "catalog contribute; a custom webhook's keys come from its own "
-            "event_key_expr."
+            "event_key_expr. Kept to GitHub's patterns for older clients; "
+            "eventTypesBySource covers every source."
+        ),
+    )
+    event_types_by_source: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Event key patterns per offered event source, for each source "
+            "that publishes a catalog. A source missing here accepts any key."
         ),
     )
     triggers: TriggerCapabilities
     features: list[str]
+    repo_providers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Git providers whose repositories a run clones with the user's "
+            "token, as RepoSource provider names (github, gitlab, ...)."
+        ),
+    )
 
 
 class DraftValidationError(_SetupContractModel):

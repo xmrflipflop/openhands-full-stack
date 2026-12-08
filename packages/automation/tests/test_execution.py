@@ -5,12 +5,16 @@ Only tests pure logic that can run without a network.  The e2e flow
 """
 
 import io
+import json
+import os
 import subprocess
 import tarfile
-from unittest.mock import AsyncMock, MagicMock, patch
+from pathlib import Path, PureWindowsPath
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
+from openhands.automation import windows_runner
 from openhands.automation.config import get_config
 from openhands.automation.constants import TARBALL_PATH
 from openhands.automation.exceptions import PermanentDispatchError, TarballNotFoundError
@@ -19,7 +23,9 @@ from openhands.automation.execution import (
     AutomationResult,
     DispatchResult,
     _env_command_prefix,
+    _is_windows_path,
     _serialize_env_vars,
+    _setup_step,
     _shell_quote,
     _upload,
     build_tarball,
@@ -150,69 +156,23 @@ class TestExternalDownloadConstants:
         assert 10 * 1024 * 1024 <= max_filesize <= 500 * 1024 * 1024
 
 
-class TestUploadUsesQueryParams:
-    """Tests for _upload using query parameters instead of path parameters.
-
-    This prevents URL normalization issues with proxies (e.g., Traefik) that
-    collapse double-slashes in paths. See:
-    - https://github.com/All-Hands-AI/OpenHands/commit/a14158e
-    - https://github.com/OpenHands/software-agent-sdk/pull/2404
-    """
+class TestUploadUsesSdkWorkspace:
+    """Tests that uploads use the SDK's workspace transport."""
 
     @pytest.mark.asyncio
-    async def test_upload_uses_query_param_for_path(self):
-        """_upload should use ?path= query param, not path in URL."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = AsyncMock()
-        mock_client.post = AsyncMock(return_value=mock_response)
+    async def test_upload_delegates_to_sdk_workspace(self):
+        workspace = MagicMock()
+        workspace.file_upload = AsyncMock()
 
         await _upload(
-            client=mock_client,
-            agent_url="https://agent.example.com",
-            session_key="test-session-key",
+            workspace=workspace,
             data=b"test data",
             dest="/tmp/automation.tar.gz",
         )
 
-        # Verify post was called with query param, not path param
-        mock_client.post.assert_called_once()
-        call_args = mock_client.post.call_args
-
-        url = call_args[0][0]
-        # URL should use query param format
-        assert "?path=" in url, f"Expected query param in URL, got: {url}"
-        assert "/tmp/automation.tar.gz" not in url.split("?")[0], (
-            f"Path should not be in URL path segment: {url}"
+        workspace.file_upload.assert_awaited_once_with(
+            b"test data", "/tmp/automation.tar.gz"
         )
-        # Verify the path is properly encoded in query string
-        assert (
-            "path=%2Ftmp%2Fautomation.tar.gz" in url
-            or "path=/tmp/automation.tar.gz" in url
-        )
-
-    @pytest.mark.asyncio
-    async def test_upload_preserves_absolute_path(self):
-        """_upload should preserve leading slash in path via query param."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = AsyncMock()
-        mock_client.post = AsyncMock(return_value=mock_response)
-
-        await _upload(
-            client=mock_client,
-            agent_url="https://agent.example.com",
-            session_key="test-session-key",
-            data=b"test data",
-            dest="/workspace/file.txt",
-        )
-
-        url = mock_client.post.call_args[0][0]
-        # The path in query param should preserve the leading slash
-        # (either URL-encoded as %2F or literal /)
-        assert "%2Fworkspace" in url or "/workspace" in url.split("?")[1]
 
 
 class TestExecuteInContextErrors:
@@ -226,10 +186,8 @@ class TestExecuteInContextErrors:
             "External tarball URL is not accessible"
         )
 
-        mock_client = AsyncMock()
         with pytest.raises(TarballNotFoundError) as exc_info:
             await execute_in_context(
-                client=mock_client,
                 agent_url="https://agent.example.com",
                 session_key="test-session-key",
                 entrypoint="python main.py",
@@ -247,9 +205,7 @@ class TestExecuteInContextErrors:
         """Non-permanent errors return DispatchResult with success=False."""
         mock_download_in_sandbox.side_effect = RuntimeError("Connection timeout")
 
-        mock_client = AsyncMock()
         result = await execute_in_context(
-            client=mock_client,
             agent_url="https://agent.example.com",
             session_key="test-session-key",
             entrypoint="python main.py",
@@ -270,7 +226,6 @@ class TestExecuteInContextErrors:
         mock_start_bash.return_value = "cmd-1"
 
         result = await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="test-session-key",
             entrypoint="python main.py",
@@ -289,10 +244,8 @@ class TestExecuteInContextErrors:
         """PermanentDispatchError during upload is also re-raised."""
         mock_upload.side_effect = PermanentDispatchError("Upload permanently failed")
 
-        mock_client = AsyncMock()
         with pytest.raises(PermanentDispatchError) as exc_info:
             await execute_in_context(
-                client=mock_client,
                 agent_url="https://agent.example.com",
                 session_key="test-session-key",
                 entrypoint="python main.py",
@@ -310,9 +263,7 @@ class TestExecuteInContextErrors:
         mock_upload.return_value = None
         mock_start_bash.return_value = "cmd-123"
 
-        mock_client = AsyncMock()
         result = await execute_in_context(
-            client=mock_client,
             agent_url="https://agent.example.com",
             session_key="test-session-key",
             entrypoint="python main.py",
@@ -326,6 +277,141 @@ class TestExecuteInContextErrors:
         assert result.sandbox_id == "test-sandbox-id"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="runs the POSIX setup step with bash")
+class TestSetupStep:
+    """The stored ``setup_script_path`` is what runs (#343)."""
+
+    def _run(self, tmp_path, setup_script_path):
+        return subprocess.run(
+            ["bash", "-c", f"{_setup_step(setup_script_path)} && echo ENTRYPOINT"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+
+    def _script(self, path, marker):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"echo {marker}\n")
+
+    @pytest.mark.parametrize("setup_script_path", [None, "", "setup.sh"])
+    def test_default_root_setup_sh_runs_when_present(self, tmp_path, setup_script_path):
+        self._script(tmp_path / "setup.sh", "ROOT_SETUP")
+        result = self._run(tmp_path, setup_script_path)
+        assert result.returncode == 0
+        assert result.stdout.split() == ["ROOT_SETUP", "ENTRYPOINT"]
+
+    @pytest.mark.parametrize("setup_script_path", [None, "setup.sh"])
+    def test_default_setup_sh_stays_optional(self, tmp_path, setup_script_path):
+        result = self._run(tmp_path, setup_script_path)
+        assert result.returncode == 0
+        assert result.stdout.split() == ["ENTRYPOINT"]
+
+    def test_custom_path_runs_instead_of_root_setup_sh(self, tmp_path):
+        self._script(tmp_path / "scripts" / "install.sh", "CUSTOM_SETUP")
+        self._script(tmp_path / "setup.sh", "ROOT_SETUP")
+        result = self._run(tmp_path, "scripts/install.sh")
+        assert result.returncode == 0
+        assert result.stdout.split() == ["CUSTOM_SETUP", "ENTRYPOINT"]
+
+    def test_missing_custom_path_fails_before_the_entrypoint(self, tmp_path):
+        self._script(tmp_path / "setup.sh", "ROOT_SETUP")
+        result = self._run(tmp_path, "scripts/install.sh")
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert (
+            "setup script not found in the tarball: scripts/install.sh" in result.stderr
+        )
+
+    def test_failing_custom_setup_stops_the_run(self, tmp_path):
+        path = tmp_path / "scripts" / "install.sh"
+        path.parent.mkdir()
+        path.write_text("exit 3\n")
+        result = self._run(tmp_path, "scripts/install.sh")
+        assert result.returncode == 3
+        assert "ENTRYPOINT" not in result.stdout
+
+    def test_path_is_quoted(self, tmp_path):
+        # The validator rejects metacharacters; the quoting must hold anyway.
+        weird = "scripts/it's here.sh"
+        self._script(tmp_path / weird, "QUOTED_SETUP")
+        result = self._run(tmp_path, weird)
+        assert result.returncode == 0
+        assert result.stdout.split() == ["QUOTED_SETUP", "ENTRYPOINT"]
+
+
+class TestSetupScriptPathWiring:
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    async def test_execute_in_context_runs_the_stored_setup_script(
+        self, mock_start_bash, mock_upload
+    ):
+        mock_start_bash.return_value = "cmd-1"
+        await execute_in_context(
+            agent_url="https://agent.example.com",
+            session_key="key",
+            entrypoint="python3 main.py",
+            tarball_source=b"fake bytes",
+            work_dir=DEFAULT_WORK_DIR,
+            setup_script_path="scripts/install.sh",
+        )
+        command = mock_start_bash.await_args.args[1]
+        assert f"&& {_setup_step('scripts/install.sh')} && python3 main.py" in command
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    async def test_execute_in_context_defaults_to_optional_setup_sh(
+        self, mock_start_bash, mock_upload
+    ):
+        mock_start_bash.return_value = "cmd-1"
+        await execute_in_context(
+            agent_url="https://agent.example.com",
+            session_key="key",
+            entrypoint="python3 main.py",
+            tarball_source=b"fake bytes",
+            work_dir=DEFAULT_WORK_DIR,
+        )
+        command = mock_start_bash.await_args.args[1]
+        assert "&& ([ ! -f setup.sh ] || bash setup.sh) && python3 main.py" in command
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._create_and_wait", new_callable=AsyncMock)
+    @patch("openhands.automation.execution.httpx.AsyncClient")
+    async def test_run_automation_runs_the_stored_setup_script(
+        self, mock_async_client, mock_create_and_wait, mock_upload, mock_bash
+    ):
+        context_manager = MagicMock()
+        context_manager.__aenter__ = AsyncMock(return_value=AsyncMock())
+        context_manager.__aexit__ = AsyncMock(return_value=None)
+        mock_async_client.return_value = context_manager
+        mock_create_and_wait.return_value = (
+            "sandbox-1",
+            "session-key",
+            "https://agent.example.com",
+        )
+        mock_bash.return_value = (0, "", "")
+
+        result = await run_automation(
+            api_url="https://api.example.com",
+            api_key="api-key",
+            entrypoint="python3 main.py",
+            tarball_source=b"fake tarball bytes",
+            keep_sandbox=True,
+            setup_script_path="scripts/install.sh",
+        )
+
+        assert result.success is True
+        command = mock_bash.await_args.args[1]
+        assert f"&& {_setup_step('scripts/install.sh')} && python3 main.py" in command
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="runs the POSIX env-file prefix with bash; Windows uses windows_runner.py",
+)
 class TestPrivateEnvironmentInjection:
     def test_env_file_is_loaded_and_removed(self, tmp_path):
         env_path = tmp_path / "private.env"
@@ -400,7 +486,6 @@ class TestPrivateEnvironmentInjection:
         mock_start_bash.return_value = "cmd-123"
 
         result = await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="session-key",
             entrypoint="python main.py",
@@ -413,10 +498,10 @@ class TestPrivateEnvironmentInjection:
         assert result.success is True
         assert mock_upload.await_count == 2
         env_upload = mock_upload.await_args_list[1]
-        assert env_upload.args[4] == f"/tmp/automation-{run_id}.tar.gz.env"
-        assert secret.encode() in env_upload.args[3]
+        assert env_upload.args[2] == f"/tmp/automation-{run_id}.tar.gz.env"
+        assert secret.encode() in env_upload.args[1]
 
-        command = mock_start_bash.await_args.args[3]
+        command = mock_start_bash.await_args.args[1]
         assert secret not in command
         assert "it's $private" not in command
         assert "set +x" in command
@@ -436,7 +521,6 @@ class TestPrivateEnvironmentInjection:
         mock_start_bash.return_value = "cmd-123"
 
         result = await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="session-key",
             entrypoint="python main.py",
@@ -459,14 +543,12 @@ class TestPrivateEnvironmentInjection:
         mock_start_bash,
         mock_bash,
     ):
-        client = AsyncMock()
         run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         env_path = f"/tmp/automation-{run_id}.tar.gz.env"
         mock_start_bash.side_effect = RuntimeError("command startup failed")
         mock_bash.return_value = (0, "", "")
 
         result = await execute_in_context(
-            client=client,
             agent_url="https://agent.example.com",
             session_key="session-key",
             entrypoint="python main.py",
@@ -480,9 +562,7 @@ class TestPrivateEnvironmentInjection:
         assert result.error == "command startup failed"
         assert mock_upload.await_count == 2
         mock_bash.assert_awaited_once_with(
-            client,
-            "https://agent.example.com",
-            "session-key",
+            ANY,
             f"rm -f -- '{env_path}'",
             timeout=int(get_config().http.http_timeout),
         )
@@ -503,7 +583,6 @@ class TestPrivateEnvironmentInjection:
 
         with pytest.raises(PermanentDispatchError) as exc_info:
             await execute_in_context(
-                client=AsyncMock(),
                 agent_url="https://agent.example.com",
                 session_key="session-key",
                 entrypoint="python main.py",
@@ -550,10 +629,126 @@ class TestPrivateEnvironmentInjection:
 
         assert result.success is True
         assert mock_upload.await_count == 2
-        assert session_key.encode() in mock_upload.await_args_list[1].args[3]
-        command = mock_bash.await_args.args[3]
+        assert session_key.encode() in mock_upload.await_args_list[1].args[1]
+        command = mock_bash.await_args.args[1]
         assert session_key not in command
         assert f"{TARBALL_PATH}.env" in command
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._create_and_wait", new_callable=AsyncMock)
+    @patch("openhands.automation.execution.httpx.AsyncClient")
+    async def test_blocking_command_injects_callback_key_but_not_agent_server_url(
+        self,
+        mock_async_client,
+        mock_create_and_wait,
+        mock_upload,
+        mock_bash,
+    ):
+        """AUTOMATION_CALLBACK_API_KEY is injected so scripts can sign their
+        completion callback (see issue #679). AGENT_SERVER_URL is not: stored
+        scripts read it as running on a local Agent Canvas."""
+        session_key = "session_" + "b" * 64
+        agent_url = "https://agent.example.com"
+        api_key = "api-key-123"
+        context_manager = MagicMock()
+        context_manager.__aenter__ = AsyncMock(return_value=AsyncMock())
+        context_manager.__aexit__ = AsyncMock(return_value=None)
+        mock_async_client.return_value = context_manager
+        mock_create_and_wait.return_value = ("sandbox-1", session_key, agent_url)
+        mock_bash.return_value = (0, "", "")
+
+        await run_automation(
+            api_url="https://api.example.com",
+            api_key=api_key,
+            entrypoint="python main.py",
+            tarball_source=b"fake tarball bytes",
+            keep_sandbox=True,
+        )
+
+        # Second upload is the env file; its bytes contain the injected vars.
+        env_bytes = mock_upload.await_args_list[1].args[1]
+        assert agent_url.encode() not in env_bytes
+        assert api_key.encode() in env_bytes
+        assert b"AGENT_SERVER_URL=" not in env_bytes
+        assert b"AUTOMATION_CALLBACK_API_KEY=" in env_bytes
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._create_and_wait", new_callable=AsyncMock)
+    @patch("openhands.automation.execution.httpx.AsyncClient")
+    async def test_blocking_command_marks_the_run_as_cloud_mode(
+        self,
+        mock_async_client,
+        mock_create_and_wait,
+        mock_upload,
+        mock_bash,
+    ):
+        """run_automation() always uses a cloud sandbox; the presets read
+        AUTOMATION_RUN_MODE to tell (#688)."""
+        session_key = "session_" + "b" * 64
+        context_manager = MagicMock()
+        context_manager.__aenter__ = AsyncMock(return_value=AsyncMock())
+        context_manager.__aexit__ = AsyncMock(return_value=None)
+        mock_async_client.return_value = context_manager
+        mock_create_and_wait.return_value = (
+            "sandbox-1",
+            session_key,
+            "https://agent.example.com",
+        )
+        mock_bash.return_value = (0, "", "")
+
+        await run_automation(
+            api_url="https://api.example.com",
+            api_key="api-key-123",
+            entrypoint="python main.py",
+            tarball_source=b"fake tarball bytes",
+            keep_sandbox=True,
+        )
+
+        env_bytes = mock_upload.await_args_list[1].args[1]
+        assert b"AUTOMATION_RUN_MODE=" in env_bytes
+        assert b"cloud" in env_bytes
+        assert b"AGENT_SERVER_URL=" not in env_bytes
+        assert b"SANDBOX_ID=" in env_bytes
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._create_and_wait", new_callable=AsyncMock)
+    @patch("openhands.automation.execution.httpx.AsyncClient")
+    async def test_blocking_command_env_vars_not_overridden_by_caller(
+        self,
+        mock_async_client,
+        mock_create_and_wait,
+        mock_upload,
+        mock_bash,
+    ):
+        """A caller-provided callback key wins over the run's API key."""
+        session_key = "session_" + "b" * 64
+        agent_url = "https://agent.example.com"
+        override_key = "caller-callback-key"
+        context_manager = MagicMock()
+        context_manager.__aenter__ = AsyncMock(return_value=AsyncMock())
+        context_manager.__aexit__ = AsyncMock(return_value=None)
+        mock_async_client.return_value = context_manager
+        mock_create_and_wait.return_value = ("sandbox-1", session_key, agent_url)
+        mock_bash.return_value = (0, "", "")
+
+        await run_automation(
+            api_url="https://api.example.com",
+            api_key="api-key",
+            entrypoint="python main.py",
+            tarball_source=b"fake tarball bytes",
+            env_vars={"AUTOMATION_CALLBACK_API_KEY": override_key},
+            keep_sandbox=True,
+        )
+
+        env_bytes = mock_upload.await_args_list[1].args[1]
+        assert override_key.encode() in env_bytes
+        assert b"'api-key'" not in env_bytes
 
 
 class TestPerRunTarballPath:
@@ -579,7 +774,6 @@ class TestPerRunTarballPath:
         run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
         await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="key",
             entrypoint="python main.py",
@@ -588,7 +782,7 @@ class TestPerRunTarballPath:
             run_id=run_id,
         )
 
-        uploaded_dest = mock_upload.call_args.args[4]  # (client, url, key, data, dest)
+        uploaded_dest = mock_upload.call_args.args[2]
         assert uploaded_dest == f"/tmp/automation-{run_id}.tar.gz"
         assert uploaded_dest != TARBALL_PATH
 
@@ -604,7 +798,6 @@ class TestPerRunTarballPath:
         run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
         await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="key",
             entrypoint="python main.py",
@@ -613,7 +806,7 @@ class TestPerRunTarballPath:
             run_id=run_id,
         )
 
-        download_dest = mock_download_in_sandbox.call_args.args[4]
+        download_dest = mock_download_in_sandbox.call_args.args[2]
         assert download_dest == f"/tmp/automation-{run_id}.tar.gz"
         assert download_dest != TARBALL_PATH
 
@@ -630,7 +823,6 @@ class TestPerRunTarballPath:
         expected_path = f"/tmp/automation-{run_id}.tar.gz"
 
         await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="key",
             entrypoint="python main.py",
@@ -639,7 +831,7 @@ class TestPerRunTarballPath:
             run_id=run_id,
         )
 
-        bash_cmd = mock_start_bash.call_args.args[3]  # (client, url, key, command)
+        bash_cmd = mock_start_bash.call_args.args[1]
         assert f"tar xzf {expected_path}" in bash_cmd
         assert f"rm -f {expected_path}" in bash_cmd
         assert TARBALL_PATH not in bash_cmd
@@ -655,7 +847,6 @@ class TestPerRunTarballPath:
         mock_start_bash.return_value = "cmd-abc"
 
         await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="key",
             entrypoint="python main.py",
@@ -664,9 +855,9 @@ class TestPerRunTarballPath:
             run_id=None,
         )
 
-        uploaded_dest = mock_upload.call_args.args[4]
+        uploaded_dest = mock_upload.call_args.args[2]
         assert uploaded_dest == TARBALL_PATH
-        bash_cmd = mock_start_bash.call_args.args[3]
+        bash_cmd = mock_start_bash.call_args.args[1]
         assert f"tar xzf {TARBALL_PATH}" in bash_cmd
 
     @pytest.mark.asyncio
@@ -691,7 +882,6 @@ class TestPerRunTarballPath:
 
         await asyncio.gather(
             execute_in_context(
-                client=AsyncMock(),
                 agent_url="https://agent.example.com",
                 session_key="key",
                 entrypoint="python main.py",
@@ -700,7 +890,6 @@ class TestPerRunTarballPath:
                 run_id=run_id_a,
             ),
             execute_in_context(
-                client=AsyncMock(),
                 agent_url="https://agent.example.com",
                 session_key="key",
                 entrypoint="python main.py",
@@ -710,7 +899,7 @@ class TestPerRunTarballPath:
             ),
         )
 
-        upload_dests = {c.args[4] for c in mock_upload.call_args_list}
+        upload_dests = {c.args[2] for c in mock_upload.call_args_list}
         assert f"/tmp/automation-{run_id_a}.tar.gz" in upload_dests
         assert f"/tmp/automation-{run_id_b}.tar.gz" in upload_dests
         assert len(upload_dests) == 2, "Each run must upload to its own unique path"
@@ -726,7 +915,6 @@ class TestPerRunTarballPath:
         mock_start_bash.return_value = "cmd-abc"
 
         await execute_in_context(
-            client=AsyncMock(),
             agent_url="https://agent.example.com",
             session_key="key",
             entrypoint="python main.py",
@@ -735,6 +923,168 @@ class TestPerRunTarballPath:
             run_id="../../etc/passwd",
         )
 
-        uploaded_dest = mock_upload.call_args.args[4]
+        uploaded_dest = mock_upload.call_args.args[2]
         assert uploaded_dest == TARBALL_PATH
         assert "etc/passwd" not in uploaded_dest
+
+
+class TestWindowsAgentServer:
+    """A Windows work dir routes the run through windows_runner.py.
+
+    On Windows the agent server rejects /tmp/... as not absolute and runs
+    commands with cmd.exe, so neither the /tmp tarball path nor the POSIX
+    chain can be used there.
+    """
+
+    WORK_DIR = (
+        "C:\\Users\\runner\\.openhands\\workspaces\\automation-runs\\"
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    )
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("C:\\Users\\runner\\runs\\1", True),
+            ("C:/Users/runner/runs/1", True),
+            ("\\\\server\\share\\runs\\1", True),
+            (DEFAULT_WORK_DIR, False),
+            ("/tmp/automation-runs/1", False),
+            ("runs/1", False),
+        ],
+    )
+    def test_is_windows_path(self, path, expected):
+        assert _is_windows_path(path) is expected
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    async def test_stages_run_in_work_dir_and_starts_runner(
+        self, mock_upload, mock_start_bash
+    ):
+        secret = "token_" + "a" * 80
+        mock_start_bash.return_value = "cmd-123"
+
+        result = await execute_in_context(
+            agent_url="http://127.0.0.1:18000",
+            session_key="session-key",
+            entrypoint=".venv/Scripts/python.exe main.py",
+            tarball_source=b"fake tarball bytes",
+            work_dir=self.WORK_DIR,
+            env_vars={"PRIVATE_TOKEN": secret},
+            run_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        )
+
+        assert result.success is True
+        assert result.bash_command_id == "cmd-123"
+        uploads = {c.args[2]: c.args[1] for c in mock_upload.await_args_list}
+        tarball_path = f"{self.WORK_DIR}\\.automation-run.tar.gz"
+        spec_path = f"{self.WORK_DIR}\\.automation-run.json"
+        runner_path = f"{self.WORK_DIR}\\.automation-run.py"
+        assert set(uploads) == {tarball_path, spec_path, runner_path}
+        assert all(PureWindowsPath(path).is_absolute() for path in uploads)
+        assert uploads[tarball_path] == b"fake tarball bytes"
+        assert json.loads(uploads[spec_path]) == {
+            "work_dir": self.WORK_DIR,
+            "tarball": tarball_path,
+            "entrypoint": ".venv/Scripts/python.exe main.py",
+            "env": {"PRIVATE_TOKEN": secret},
+        }
+        assert uploads[runner_path] == Path(windows_runner.__file__).read_bytes()
+
+        command = mock_start_bash.await_args.args[1]
+        assert command == (
+            f'uv run --no-project --python ">=3.12" python'
+            f' "{runner_path}" "{spec_path}"'
+        )
+        assert secret not in command
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._download_in_sandbox")
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    async def test_tarball_url_fails_without_downloading(
+        self, mock_start_bash, mock_download
+    ):
+        result = await execute_in_context(
+            agent_url="http://127.0.0.1:18000",
+            session_key="session-key",
+            entrypoint="python main.py",
+            tarball_source="https://example.com/automation.tar.gz",
+            work_dir=self.WORK_DIR,
+        )
+
+        assert result.success is False
+        assert "Windows" in (result.error or "")
+        mock_download.assert_not_called()
+        mock_start_bash.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    async def test_start_failure_removes_spec_with_cmd_syntax(
+        self, mock_upload, mock_start_bash, mock_bash
+    ):
+        mock_start_bash.side_effect = RuntimeError("command startup failed")
+        mock_bash.return_value = (0, "", "")
+
+        result = await execute_in_context(
+            agent_url="http://127.0.0.1:18000",
+            session_key="session-key",
+            entrypoint="python main.py",
+            tarball_source=b"fake tarball bytes",
+            work_dir=self.WORK_DIR,
+            env_vars={"PRIVATE_VALUE": "secret"},
+        )
+
+        assert result.success is False
+        mock_upload.assert_awaited()
+        mock_bash.assert_awaited_once_with(
+            ANY,
+            f'del /f /q "{self.WORK_DIR}\\.automation-run.json"',
+            timeout=int(get_config().http.http_timeout),
+        )
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    async def test_successful_start_leaves_the_spec_for_the_runner(
+        self, mock_upload, mock_start_bash, mock_bash
+    ):
+        """The runner starts after this call returns (uv may first fetch a
+        Python), so deleting the spec here would fail the run."""
+        mock_start_bash.return_value = "cmd-123"
+
+        result = await execute_in_context(
+            agent_url="http://127.0.0.1:18000",
+            session_key="session-key",
+            entrypoint="python main.py",
+            tarball_source=b"fake tarball bytes",
+            work_dir=self.WORK_DIR,
+            env_vars={"PRIVATE_VALUE": "secret"},
+        )
+
+        assert result.success is True
+        mock_bash.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    async def test_run_without_env_vars_sends_an_empty_env(
+        self, mock_upload, mock_start_bash
+    ):
+        """The runner merges ``spec["env"]`` into its environment, so the spec
+        must carry a mapping even when the run has no variables."""
+        mock_start_bash.return_value = "cmd-123"
+
+        await execute_in_context(
+            agent_url="http://127.0.0.1:18000",
+            session_key="session-key",
+            entrypoint="python main.py",
+            tarball_source=b"fake tarball bytes",
+            work_dir=self.WORK_DIR,
+        )
+
+        uploads = {c.args[2]: c.args[1] for c in mock_upload.await_args_list}
+        spec = json.loads(uploads[f"{self.WORK_DIR}\\.automation-run.json"])
+        assert spec["env"] == {}
