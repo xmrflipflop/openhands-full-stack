@@ -148,6 +148,11 @@ function resolveConversationWorktreeRoot(raw) {
 const conversationWorktreeRoot = resolveConversationWorktreeRoot(
   process.env.OH_CONVERSATION_WORKTREE_ROOT,
 );
+// TLS trust bundle for the backend's outbound HTTPS calls (local LLM
+// providers): resolved by the launcher (operator SSL_CERT_FILE env var, else
+// the system CA bundle) and applied to the backend app only, so a custom
+// bundle for LLM traffic never changes how the other apps verify TLS.
+const sslCertFile = requireStackVar("STACK_SSL_CERT_FILE");
 // Per-conversation working dir base for conversations without explicit workspace.
 // Frontend reads via import.meta.env.VITE_WORKING_DIR.
 // DEV honors at serve time (Vite exposes VITE_* to import.meta.env).
@@ -298,6 +303,12 @@ const apps = [
       // Exported into every agent command so agents can call the automation
       // service API the same way upstream's agent-canvas launcher does.
       OPENHANDS_AUTOMATION_API_KEY: apiKey,
+      // TLS trust bundle for the backend's outbound HTTPS calls (local LLM
+      // providers): a bare /etc/ssl read via SSL_CERT_FILE is the only config
+      // seam httpx honors in all Python versions (requests honors
+      // REQUESTS_CA_BUNDLE instead), and OpenAI/LiteLLM read SSL_CERT_FILE
+      // via httpx. Resolved by the launcher (FR23).
+      SSL_CERT_FILE: sslCertFile,
       ...(conversationWorktreeRoot && { OH_CONVERSATION_WORKTREE_ROOT: conversationWorktreeRoot }),
       PYTHONUNBUFFERED: "1",
     },
