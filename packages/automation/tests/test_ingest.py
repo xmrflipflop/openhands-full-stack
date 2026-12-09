@@ -5,6 +5,7 @@ FastAPI app — which is the point of the seam.
 """
 
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     IntegrationEvent,
 )
+from openhands.automation.utils.time import utcnow
 
 
 @pytest.fixture
@@ -76,6 +78,7 @@ def make_automation(
     user_id: uuid.UUID,
     trigger: dict,
     name: str = "Test Automation",
+    observability_associations: dict[str, str] | None = None,
 ) -> Automation:
     """Build an event-triggered automation."""
     return Automation(
@@ -86,6 +89,7 @@ def make_automation(
         tarball_path="oh-internal://uploads/test.tar.gz",
         entrypoint="python main.py",
         trigger=trigger,
+        observability_associations=observability_associations,
     )
 
 
@@ -125,10 +129,16 @@ def captured_telemetry(monkeypatch: pytest.MonkeyPatch):
         async def __aexit__(self, *args) -> bool:
             return False
 
+        async def aclose(self) -> None:
+            return None
+
         async def post(self, url: str, *, json: dict[str, Any]) -> FakeResponse:
             events.append(str(json["event"]))
             return FakeResponse()
 
+    # The shared client caches the first instance it creates; start the test
+    # without one so the fake is dropped again with the rest of the patch.
+    monkeypatch.setattr(telemetry, "_telemetry_http_client", None)
     monkeypatch.setattr(telemetry.httpx, "AsyncClient", FakeClient)
     yield events
     clear_config_cache()
@@ -164,6 +174,7 @@ async def test_accept_event_matching_automation_creates_run(
     async_session,
     slack_payload: dict,
     mock_authenticated_user,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """A matching trigger produces one PENDING run, with no HTTP involved."""
     automation = make_automation(
@@ -172,6 +183,11 @@ async def test_accept_event_matching_automation_creates_run(
         {"type": "event", "source": "slack", "on": "app_mention"},
     )
     async_session.add(automation)
+    monkeypatch.setattr(
+        "openhands.automation.ingest.current_span_context",
+        lambda: "serialized-event-context",
+    )
+
     await async_session.commit()
 
     result = await accept_event(
@@ -193,6 +209,159 @@ async def test_accept_event_matching_automation_creates_run(
     assert str(run.id) == result.run_ids[0]
     assert run.automation_id == automation.id
     assert run.status == AutomationRunStatus.PENDING
+    events = await fetch_events(async_session)
+    assert len(events) == 1
+    assert run.trigger_event_id == events[0].id
+    assert run.observability_parent_span_context == "serialized-event-context"
+
+
+@pytest.mark.asyncio
+async def test_event_updates_last_triggered_only_for_a_new_matching_run(
+    org_id, async_session, mock_authenticated_user
+):
+    automation = make_automation(
+        org_id,
+        mock_authenticated_user.user_id,
+        {"type": "event", "source": "jira_dc", "on": "comment_created"},
+    )
+    previous_poll = datetime(2026, 1, 1, tzinfo=UTC)
+    automation.last_polled_at = previous_poll
+    async_session.add(automation)
+    await async_session.commit()
+
+    event = AcceptedEvent(
+        source="jira_dc",
+        event_key="comment_created",
+        payload={"webhookEvent": "comment_created", "issue": {"key": "TEST-1"}},
+        provider_event_id="jira-delivery-1",
+    )
+    before = utcnow()
+    result = await accept_event(org_id, event, async_session)
+    await async_session.refresh(automation)
+    first_triggered = automation.last_triggered_at
+    assert first_triggered is not None
+    assert before <= first_triggered <= utcnow()
+    assert len(result.run_ids) == 1
+    assert automation.last_polled_at == previous_poll
+
+    duplicate = await accept_event(org_id, event, async_session)
+    unmatched = await accept_event(
+        org_id,
+        AcceptedEvent(
+            source="jira_dc",
+            event_key="jira:issue_created",
+            payload={"webhookEvent": "jira:issue_created"},
+            provider_event_id="jira-delivery-2",
+        ),
+        async_session,
+    )
+    await async_session.refresh(automation)
+    assert duplicate.duplicate
+    assert unmatched.matched == 0
+    assert automation.last_triggered_at == first_triggered
+    assert len(await fetch_runs(async_session)) == 1
+
+
+@pytest.mark.asyncio
+async def test_event_last_triggered_rolls_back_with_run(
+    org_id, async_session, mock_authenticated_user
+):
+    from openhands.automation.utils.webhook import create_automation_run
+
+    automation = make_automation(
+        org_id,
+        mock_authenticated_user.user_id,
+        {"type": "event", "source": "jira_dc", "on": "comment_created"},
+    )
+    async_session.add(automation)
+    await async_session.commit()
+    await create_automation_run(automation, async_session)
+    await async_session.flush()
+    await async_session.refresh(automation)
+    assert automation.last_triggered_at is not None
+
+    await async_session.rollback()
+    await async_session.refresh(automation)
+    assert automation.last_triggered_at is None
+    assert await fetch_runs(async_session) == []
+
+
+@pytest.mark.asyncio
+async def test_accept_event_stores_and_traces_observability_associations(
+    org_id: uuid.UUID,
+    async_session,
+    mock_authenticated_user,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Configured JMESPath associations are attached once to run-created spans."""
+    payload = {
+        "repository": {"full_name": "OpenHands/automation"},
+        "pull_request": {
+            "number": 544,
+            "html_url": "https://github.com/OpenHands/automation/pull/544",
+        },
+    }
+    automation = make_automation(
+        org_id,
+        mock_authenticated_user.user_id,
+        {"type": "event", "source": "github", "on": "pull_request.review_requested"},
+        observability_associations={
+            "scm.repository.full_name": "repository.full_name",
+            "scm.pull_request.number": "pull_request.number",
+            "scm.pull_request.url": "pull_request.html_url",
+            "automation.subject.id": (
+                "join('', [repository.full_name, '#', to_string(pull_request.number)])"
+            ),
+            "ignored.object": "repository",
+            "ignored.missing": "does_not_exist",
+        },
+    )
+    async_session.add(automation)
+    await async_session.commit()
+
+    span_attrs: list[dict[str, Any]] = []
+    events: list[tuple[str, dict[str, Any] | None]] = []
+
+    @contextmanager
+    def capture_span(name: str, attributes: dict[str, Any] | None = None, **kwargs):
+        if name == "automation.route.run_created":
+            span_attrs.append(attributes or {})
+        yield None
+
+    monkeypatch.setattr("openhands.automation.ingest.span", capture_span)
+    monkeypatch.setattr(
+        "openhands.automation.ingest.add_event",
+        lambda name, attributes=None: events.append((name, attributes)),
+    )
+
+    result = await accept_event(
+        org_id,
+        AcceptedEvent(
+            source="github",
+            event_key="pull_request.review_requested",
+            payload=payload,
+        ),
+        async_session,
+    )
+
+    assert result.matched == 1
+    runs = await fetch_runs(async_session)
+    assert runs[0].observability_associations == {
+        "scm.repository.full_name": "OpenHands/automation",
+        "scm.pull_request.number": 544,
+        "scm.pull_request.url": "https://github.com/OpenHands/automation/pull/544",
+        "automation.subject.id": "OpenHands/automation#544",
+    }
+    assert span_attrs[0]["automation.run_id"] == result.run_ids[0]
+    assert span_attrs[0]["scm.repository.full_name"] == "OpenHands/automation"
+    assert span_attrs[0]["scm.pull_request.number"] == 544
+    assert span_attrs[0]["automation.subject.id"] == "OpenHands/automation#544"
+    run_created_events = [
+        attributes
+        for name, attributes in events
+        if name == "automation.route.run_created"
+    ]
+    assert run_created_events == [span_attrs[0]]
 
 
 @pytest.mark.asyncio
@@ -543,7 +712,6 @@ async def test_accept_event_emits_telemetry_without_a_request(
     assert result.matched == 1
     assert captured_telemetry == [
         "automation_event_matched",
-        "automation_run_scheduled",
         "automation_run_created",
     ]
 
@@ -582,6 +750,43 @@ async def test_accept_event_telemetry_needs_a_session_source(
 
     assert result.matched == 1
     assert captured_telemetry == []
+
+
+@pytest.mark.asyncio
+async def test_accept_event_skips_product_telemetry_when_nothing_matches(
+    org_id: uuid.UUID,
+    async_session,
+    async_session_factory,
+    slack_payload: dict,
+    mock_authenticated_user,
+    captured_telemetry: list[str],
+):
+    async_session.add(
+        make_automation(
+            org_id,
+            mock_authenticated_user.user_id,
+            {"type": "event", "source": "slack", "on": "message"},
+        )
+    )
+    await async_session.commit()
+
+    result = await accept_event(
+        org_id,
+        AcceptedEvent(
+            source="slack",
+            event_key="app_mention",
+            payload=slack_payload,
+        ),
+        async_session,
+        session_factory=async_session_factory,
+    )
+
+    assert result.matched == 0
+    assert captured_telemetry == []
+
+    events = await fetch_events(async_session)
+    assert len(events) == 1
+    assert events[0].matched_count == 0
 
 
 @pytest.mark.asyncio

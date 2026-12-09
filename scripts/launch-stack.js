@@ -22,6 +22,8 @@
  *   - Resolve the session API key: LOCAL_BACKEND_API_KEY env ->
  *     <workspace_dir>/dev-local-api-key -> generate + persist (FR8b).
  *   - Resolve bind addresses: flag -> legacy DEV_*_BIND env -> loopback (FR17).
+ *   - Resolve the backend TLS trust bundle: SSL_CERT_FILE env -> the system
+ *     CA bundle default (FR23).
  *   - Production preflight: abort if the prebuilt frontend is missing (FR8c).
  *   - Hand off to PM2: foreground (default) via `pm2-runtime start` with a
  *     throwaway PM2_HOME keyed on the tag; `--background` via `pm2 start`
@@ -66,6 +68,9 @@ const PROD_PORT_OFFSET = 5; // separates prod from dev of the same id.
 const PORT_MIN = 1024;
 const PORT_MAX = 65535;
 const LOOPBACK = "127.0.0.1";
+// System CA bundle the backend's TLS clients (LLM provider calls) trust by
+// default. Overridable via the SSL_CERT_FILE env var (FR23).
+const SSL_CERT_FILE_DEFAULT = "/etc/ssl/certs/ca-certificates.crt";
 
 const DEV_ID_FILE = path.join(REPO_ROOT, ".dev-id");
 const CANVAS_BUILD_DIR = path.join(REPO_ROOT, "packages", "OpenHands", "build");
@@ -428,6 +433,12 @@ function resolve(values) {
   // env set (e.g., via `just setup --production`).
   const conversationWorkingDir = path.join(workspaceDir, 'project');
 
+  // TLS trust bundle for the backend's outbound HTTPS calls (local LLM
+  // providers, registries): the operator's SSL_CERT_FILE env var when set,
+  // otherwise the system CA bundle (FR23).
+  const sslCertFile =
+    (process.env.SSL_CERT_FILE || "").trim() || SSL_CERT_FILE_DEFAULT;
+
   // Runtime-services advertisement (FR22): build the runtime_services block the
   // frontend renders into agent system prompts, so agents know every local
   // service (agent-server, ingress, frontend, automation) and how to reach the
@@ -482,6 +493,7 @@ function resolve(values) {
     automationStorageDir,
     automationWorkspaceDir,
     conversationWorkingDir,
+    sslCertFile,
     runtimeServicesInfo,
   };
 }
@@ -511,6 +523,7 @@ function buildStackEnv(r) {
     STACK_AUTOMATION_WORKSPACE_DIR: r.automationWorkspaceDir,
     STACK_VITE_WORKING_DIR: r.conversationWorkingDir,
     STACK_RUNTIME_SERVICES_INFO: r.runtimeServicesInfo ?? "",
+    STACK_SSL_CERT_FILE: r.sslCertFile,
     NODE_ENV: r.nodeEnv,
   };
 }

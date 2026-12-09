@@ -1,6 +1,6 @@
 # Automations Service
 
-Self-contained microservice that schedules and dispatches automation runs inside OpenHands Cloud sandboxes.
+Self-contained microservice that schedules and dispatches automation runs inside OpenHands sandboxes.
 
 ## Cross-Repository Boundaries
 
@@ -8,12 +8,36 @@ This repository owns the Automation Service: automation definitions, cron schedu
 
 Related repositories have different responsibilities:
 
-- [`OpenHands/software-agent-sdk`](https://github.com/OpenHands/software-agent-sdk) owns the Python SDK, Agent Server, canonical API, and execution behavior.
-- [`OpenHands/typescript-client`](https://github.com/OpenHands/typescript-client) owns the browser-compatible typed client for the Agent Server API.
+- [`OpenHands/software-agent-sdk`](https://github.com/OpenHands/software-agent-sdk) owns the Python SDK, Agent Server, canonical API, execution behavior, and the browser-compatible TypeScript client under `clients/typescript/`.
 - [`OpenHands/OpenHands`](https://github.com/OpenHands/OpenHands) owns Agent Canvas UI, frontend integration, and local-stack orchestration.
 - [`OpenHands/extensions`](https://github.com/OpenHands/extensions) owns reusable skills, plugins, automations, and integrations.
 
 If a PR is opened in the wrong repository, explicitly recommend closing and moving it to the repository that owns the change rather than merging it here. PRs must follow the repository's contribution and applicable code-review guidance.
+
+For issue triage, read [the review guide](.agents/skills/custom-codereview-guide.md#issue-triage-ownership-and-scope)
+for ownership and scope; PR evidence is not an issue-readiness requirement.
+
+## Review-Facing Implementation Checklist
+
+Before opening a PR that changes scheduling, dispatch, run state, or sandbox
+lifecycle:
+
+- Enumerate the affected run-state transitions and competing actors (scheduler,
+  dispatcher, callback, watchdog, retry, and cleanup). Make claims and terminal
+  writes idempotent, release leases on every exit, and make persisted status
+  reflect the real sandbox or process outcome.
+- Compare maximum duration, schedule interval, retry policy, and per-user sandbox
+  capacity. Prevent self-overlap or apply explicit backpressure without pausing
+  or evicting the user's interactive sandbox.
+- Authorize organization, automation, upload, callback, and execution ownership
+  independently. Forward only the secrets required by the sandboxed workload and
+  validate webhook, tarball, entrypoint, and git-sync paths before filesystem use.
+- Keep PostgreSQL and SQLite behavior aligned. A schema change should use one
+  coherent migration with one Alembic head and a complete upgrade path from the
+  released schema.
+- Trace schema, environment, preset, callback, and catalog changes through their
+  real producer and consumer in the SDK, Canvas, or extensions repository. Do
+  not document or test against variables and endpoints production never supplies.
 
 ## Repository Structure
 
@@ -23,48 +47,81 @@ automation/
 │   └── automation/          # Main application package (openhands.automation namespace)
 │       ├── app.py              # FastAPI app, lifespan, background tasks
 │       ├── auth.py             # Auth via OpenHands /api/v1/users/me (API key + cookie)
-│       ├── config.py           # Pydantic settings (Settings, env prefix AUTOMATION_)
+│       ├── capabilities_router.py  # Capability discovery and preflight validation
+│       ├── config.py           # Pydantic settings (AppConfig sections, env prefix AUTOMATION_)
 │       ├── constants.py        # Timeouts, polling intervals, sandbox constants
+│       ├── conversations.py    # Routes an event to its subject's conversation
 │       ├── db.py               # Database engine and session factory (asyncpg / Cloud SQL)
 │       ├── dispatcher.py       # Polls PENDING runs, dispatches to sandbox (fire-and-forget)
+│       ├── draft_router.py     # Saved setup draft CRUD and test dispatch routes
+│       ├── draft_schemas.py    # Draft body validation and normalization
+│       ├── event_router.py     # Receives webhook events, triggers automations
+│       ├── factory_router.py   # Factory CRUD (named groups of automations)
+│       ├── exceptions.py       # Transient vs terminal failure exceptions
 │       ├── execution.py        # Sandbox lifecycle: create → upload → execute → delete
+│       ├── filter_eval.py      # JMESPath-based filter evaluation for event matching
+│       ├── ingest.py           # Transport-neutral event ingestion (accept_event)
+│       ├── kv_router.py        # Per-automation KV store API (+ kv_helpers/kv_metrics/kv_schemas)
 │       ├── logger.py           # JSON structured logging configuration
+│       ├── middleware.py       # ASGI middleware
 │       ├── models.py           # SQLAlchemy models (Automation, AutomationRun, TarballUpload)
+│       ├── preset_router.py    # Preset-based automation creation
+│       ├── providers.py        # Event provider descriptors and signature verifiers
 │       ├── router.py           # API routes (CRUD, trigger, callback, runs list)
 │       ├── scheduler.py        # Cron scheduler — polls automations, creates PENDING runs
 │       ├── schemas.py          # Pydantic request/response schemas
+│       ├── service_router.py   # Service-key routes for Enterprise (factory lookup)
+│       ├── subjects.py         # Maps an external subject to a conversation id
+│       ├── telemetry.py        # PostHog product telemetry (+ telemetry_router.py)
+│       ├── trigger_matcher.py  # Trigger matching for event-based automations
 │       ├── uploads.py          # Tarball upload router
+│       ├── usage_router.py     # Instance-wide totals for the OpenHands server's usage report
 │       ├── watchdog.py         # Staleness watchdog — marks hung runs as FAILED
-│       ├── git_sync/           # Bidirectional git sync (local mode only, see below)
+│       ├── webhook_router.py   # Custom webhook CRUD
+│       ├── backends/           # Execution backends (Cloud, Local)
+│       ├── event_schemas/      # Typed event payloads (GitHub, Jira DC, Bitbucket DC, custom)
+│       ├── git_sync/           # Bidirectional git sync, one repo per org (see below)
 │       │   ├── client.py       # Async `git` CLI wrapper (clone/pull/commit/push)
+│       │   ├── config_override.py  # Per-org runtime config overrides
 │       │   ├── loop.py         # Sync cycle, background loop, mark_git_sync_dirty hook
 │       │   ├── router.py       # Git sync status/trigger API
 │       │   ├── schemas.py      # Git sync request/response schemas
+│       │   ├── secret_store.py # At-rest encryption for org tokens/keys
 │       │   └── serializer.py   # Automation <-> git file-tree (de)serializer
+│       ├── presets/            # Preset tarball templates (prompt/, plugin/)
 │       ├── streams/            # Stream sources (Slack Socket Mode, see below)
 │       │   ├── base.py         # StreamProvider protocol, per-source health
 │       │   ├── slack.py        # Slack Socket Mode provider
 │       │   └── supervisor.py   # Source registry, supervised task per source
 │       ├── storage/            # File storage abstraction
 │       │   ├── file_store.py   # Abstract base class for file storage
-│       │   └── google_cloud.py # GCS implementation
+│       │   ├── factory.py      # Storage backend selection
+│       │   ├── google_cloud.py # GCS implementation
+│       │   ├── local.py        # Local filesystem implementation
+│       │   └── s3.py           # S3 implementation
 │       └── utils/              # Utility modules
 │           ├── api_key.py      # Per-user API key minting via service key
+│           ├── change_events.py  # Audit hook: one change row per automation write (before_flush)
 │           ├── cron.py         # Cron schedule utilities (next/prev fire time)
+│           ├── enterprise_client.py  # Enterprise service API: org membership / account type
+│           ├── run_as.py       # Run-as identity: resolve on create, check on change, move uploads
 │           ├── run.py          # Run status transitions (create, mark, update)
 │           ├── sandbox.py      # Sandbox verification and cleanup
 │           ├── tarball_validation.py  # Tarball path validation (internal/external)
-│           └── time.py         # UTC time helpers
+│           ├── time.py         # UTC time helpers
+│           ├── visibility.py   # Which automations a user may see (private vs organization)
+│           └── ...             # agent_server, kv, log_context, templates, webhook, ...
 ├── containers/
 │   └── Dockerfile          # Container image definition
+├── docs/                    # Design docs (KV store, run-phase reporting)
 ├── migrations/              # Alembic migrations
 ├── scripts/
 │   ├── test_automation.py  # E2E test (sandbox lifecycle with live streaming)
+│   ├── test_kv_e2e.py      # KV store E2E test
 │   └── test_tarball/       # Tarball contents uploaded to sandbox during test
 │       ├── main.py         # Test script run inside sandbox (SDK workspace test)
 │       └── setup.sh        # Installs SDK inside sandbox
-├── tests/                   # Unit tests (flat structure, no external deps)
-│   ├── integration/        # Integration tests (require OPENHANDS_API_KEY)
+├── tests/                   # Unit and container-backed integration tests
 │   ├── test_auth.py
 │   ├── test_dispatcher.py
 │   ├── test_execution.py
@@ -74,28 +131,12 @@ automation/
 └── pyproject.toml
 ```
 
-## Cross-Repo Coordination
-
-Three repos work together:
-
-| Repo | Branch | Purpose |
-|------|--------|---------|
-| `OpenHands/automation` | `dispatch-phase1b` | Automation service (this repo) |
-| `OpenHands/deploy` (aka `All-Hands-AI/deploy`) | `dispatch-phase1b` | Deploys automation as a sidecar |
-| `OpenHands/software-agent-sdk` | `feat/saas-runtime-mode` | SDK changes for in-sandbox execution |
-
-**AUTOMATION_SHA linking**: The deploy repo references a specific automation commit in two workflow files:
-- `.github/workflows/deploy.yaml` → `AUTOMATION_SHA: "<full-sha>"`
-- `.github/workflows/deploy-automation.yaml` → `AUTOMATION_SHA: "<full-sha>"`
-
-After pushing to the automation repo, update both files in the deploy repo.
-
 ## Configuration
 
 Configuration is centralized in `config.py` using a composed `AppConfig` with typed sections:
 
 ```python
-from automation.config import get_config
+from openhands.automation.config import get_config
 
 config = get_config()
 config.service.db_host          # ServiceSettings (AUTOMATION_ prefix)
@@ -117,15 +158,12 @@ config.log.log_level            # LogSettings (no prefix)
 
 ```bash
 # Pre-commit (run from repo root)
-pre-commit run --files openhands/**/*.py scripts/**/*.py tests/**/*.py --show-diff-on-failure
+uv run pre-commit run --all-files --show-diff-on-failure
 
-# Unit tests (no external deps, skips Docker-dependent tests)
-uv run pytest tests/ -v --ignore=tests/integration
+# Test suite (requires Docker for the PostgreSQL fixture; some tests also use MinIO or fake-gcs-server containers)
+uv run python -m pytest tests/
 
-# Integration test (requires OPENHANDS_API_KEY)
-OPENHANDS_API_KEY=sk-oh-... uv run pytest tests/integration/ -v
-
-# E2E test script (live sandbox, ~80s)
+# E2E test script (requires OPENHANDS_API_KEY and a live sandbox service)
 OPENHANDS_API_KEY=sk-oh-... uv run python scripts/test_automation.py --api-url https://staging.all-hands.dev
 ```
 
@@ -133,12 +171,13 @@ OPENHANDS_API_KEY=sk-oh-... uv run python scripts/test_automation.py --api-url h
 
 - Cloud product events use the server-authoritative Cloud user ID as the PostHog `distinct_id`; never trust a client telemetry header as Cloud identity.
 - Local Agent Canvas requests carry their consented PostHog identity in `X-OpenHands-Telemetry-Distinct-Id`. Store that value on newly created automations and runs so asynchronous lifecycle events retain the same identity.
+- `AUTOMATION_TELEMETRY_DEPLOYMENT_MODE` (`local` | `cloud` | `self_hosted`) overrides the `deployment_mode` / `deployment_kind` event labels; self-hosted Enterprise runs in cloud mode but must report `self_hosted` / `local`. Every `automation_created` capture also carries `automation_name` and `is_first_automation_in_org` (see `automation_created_properties`). Self-hosted deployments send it as `ohe_automation_created` (see `automation_created_event`).
 - Local events with no Canvas attribution fall back to the DB-backed automation backend ID. Keep `automation_backend_id` as an event property for installation analysis rather than substituting it for a known person identity.
 - Local consent is stored per frontend distinct ID. Attributed events require consent for their resolved identity; only unattributed backend-level events use the aggregate installation consent.
 
 ## PR-Specific Documents
 
-When working on a PR that requires design documents, live-test logs, development-only scripts, or other temporary artifacts that should **not** be merged to `main`, store them in a `.pr/` directory at the repository root.
+When working on a PR that requires design documents, live-test logs, development-only scripts, or other temporary artifacts that should not remain on `main`, store them in a `.pr/` directory at the repository root.
 
 ```bash
 mkdir -p .pr
@@ -149,13 +188,13 @@ mkdir -p .pr
 └── notes.md        # Any other PR-specific content
 ```
 
-The `PR Artifacts` workflow warns reviewers when `.pr/` exists on a PR and automatically removes the directory with a follow-up commit when a same-repo PR is approved. Fork PRs must remove `.pr/` manually before merge.
+The `PR Artifacts` workflow warns reviewers when a PR adds or changes files under `.pr/`. After a same-repository or fork PR merges to `main`, the next release PR update removes the directory from `main` in the same push as its version bump (`cleanup-pr-artifacts` in `.github/workflows/release.yml`). No separate cleanup PR is opened, and the source PR is not modified.
 
 Important notes:
 
 - Do not put anything in `.pr/` that needs to be preserved.
 - The `.pr/` check is informational during development; it posts a notice rather than blocking the PR.
-- For fork PRs, remove `.pr/` manually before merging.
+- Release-please PRs fail the required `unit-tests` check while their committed tree contains `.pr/`. Refresh the release PR by rerunning the latest `release` workflow on its target branch, then let the check rerun before merging.
 
 
 ## Dispatch Pipeline
@@ -163,38 +202,46 @@ Important notes:
 The dispatcher uses a **fire-and-forget** model. For each PENDING run:
 
 1. **Fetch per-user API key** — `get_api_key_for_automation_run()` mints a key via the service key
-2. **Resolve tarball** — Internal (`oh-internal://`) downloads from GCS; external (HTTP) URLs are downloaded inside the sandbox
-3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth)
+2. **Resolve tarball** — Internal (`oh-internal://`) downloads from GCS; external (HTTP) URLs are downloaded inside the sandbox. A prompt or plugin preset tarball gets the service's current runner (`main.py`, `setup.sh`, `finish_tool_hook.py`) in place of the one baked in at creation (`with_current_preset_runner`); the stored tarball is not rewritten
+3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth); a run that selects an agent profile calls `POST /api/v1/sandboxes/start-with-agent-profile` instead, so the sandbox uses that profile's sandbox spec. An app server without that route answers 404/405 and the run fails without a sandbox
 4. **Wait for RUNNING** — Poll `GET /api/v1/sandboxes?id=<id>` until status=RUNNING
 5. **Upload/download tarball** — `POST /api/file/upload/<path>` (agent-server) or `curl` inside sandbox
-6. **Start entrypoint** — `POST /api/bash/start_bash_command` (agent-server)
-   - Extracts tarball, runs setup.sh (if present), exports env vars, runs entrypoint
-7. **Return immediately** — Dispatcher does not wait for completion
+6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes onto the sandbox's workspace volume (the conversation loads it again after a paused sandbox resumes) and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step.
+7. **Start entrypoint** — `POST /api/bash/start_bash_command` (agent-server)
+   - Extracts tarball, runs the setup script (the automation's `setup_script_path`; the default root `setup.sh` is skipped when absent, any other path must exist), exports env vars, runs entrypoint. Plugin-spec runs always use the bundle's root `setup.sh` wrapper
+   - Native Windows local mode (the run's work dir is a drive path): the agent-server runs commands with cmd.exe, so the tarball, a JSON spec (env vars + entrypoint) and `windows_runner.py` are uploaded into the work dir and `uv run --no-project python <runner> <spec>` does the same steps, running `setup.py` instead of `setup.sh`
+8. **Return immediately** — Dispatcher does not wait for completion
 
 Completion is handled asynchronously:
-- **Happy path**: SDK inside sandbox POSTs to `POST /api/v1/automations/runs/{id}/complete`
+- **Happy path**: SDK inside sandbox POSTs to `POST /v1/runs/{id}/complete` on the service (injected as `AUTOMATION_CALLBACK_URL`; the service serves it under the `/api/automation` base path)
 - **Fallback**: Watchdog scans for runs past their `timeout_at` deadline, verifies status via sandbox bash history, and marks as COMPLETED or FAILED
 
 ### Env Vars Injected Into Sandbox
 
 | Variable | Source | Purpose |
 |----------|--------|---------|
-| `OPENHANDS_API_KEY` | Per-user key issued via service key | SDK auth for get_llm()/get_secrets() |
-| `OPENHANDS_CLOUD_API_URL` | Config (`openhands_api_base_url`) | Cloud API base URL |
-| `SANDBOX_ID` | From sandbox creation response | SDK reads for settings API calls |
-| `SESSION_API_KEY` | From sandbox creation response | SDK reads for settings API auth |
+| `OPENHANDS_API_KEY` | Per-user key issued via service key (cloud) | SDK auth for get_llm()/get_secrets() |
+| `OPENHANDS_CLOUD_API_URL` | Config (`openhands_api_base_url`, cloud) | Cloud API base URL |
+| `AUTOMATION_RUN_MODE` | Both backends (`cloud` / `local`), and `run_automation()` (`cloud`) | Tells the preset scripts which workspace to use. `AGENT_SERVER_URL` never decides this, whether it is set or not. Without the variable (a service from 1.27.0 or earlier) the presets treat `SANDBOX_ID` as cloud and its absence as local |
+| `AGENT_SERVER_URL` | Local backend only; never exported into a cloud sandbox | Agent-server URL from the sandbox's point of view. Scripts stored in existing automations (catalog bundles, scripts written from the openhands-automation skill, preset runners from 1.27.0 and earlier) read its presence as "local Agent Canvas", so a cloud run must not get it |
+| `AUTOMATION_CALLBACK_API_KEY` | Local backend, when configured; cloud dispatcher and `run_automation()` (the per-user key) | Key for signing the completion callback (local: the automation service key, not the agent-server session key; cloud: the same key as `OPENHANDS_API_KEY`) |
+| `SANDBOX_ID` | Cloud sandbox creation response | SDK reads for settings API calls |
+| `SESSION_API_KEY` | Cloud sandbox creation response or local backend | SDK reads for settings API auth |
+| `AUTOMATION_FACTORY_TOKEN` | Dispatcher, cloud mode only, when the automation belongs to a factory and the service key is set | Run token naming the run's factory, for services that hold the service key (see Factory references from other services). Absent in local mode, for an automation with no factory, and without a service key; the run starts anyway |
 | `AUTOMATION_CALLBACK_URL` | Constructed by dispatcher | SDK posts completion status here |
 | `AUTOMATION_RUN_ID` | Run ID | Included in callback payload |
 | `AUTOMATION_EVENT_PAYLOAD` | Trigger context JSON | Available to user's script; preset scripts also use it to set a descriptive conversation title |
-| `AUTOMATION_CONVERSATION_ID` | Derived by the service, `continue_conversation` runs only | The id the script must give its conversation, so a later event on the same subject reaches it. A custom script that ignores it gets a fresh conversation per event |
+| `AUTOMATION_CONVERSATION_ID` | Derived by the service for `continue_conversation` runs; the started conversation's id when the app server started it | The id the script must give its conversation, so a later event on the same subject reaches it. A custom script that ignores it gets a fresh conversation per event |
+| `AUTOMATION_CONVERSATION_STARTED` | `app_server`, cloud mode, when the service started the conversation | The stock runners attach to `AUTOMATION_CONVERSATION_ID` with `RemoteConversation.attach` instead of building an agent and creating it, and register it with the workspace so the completion callback reports it as the run's conversation. Absent otherwise |
+| `AUTOMATION_RUNNER_REPOS` | JSON list, set with `AUTOMATION_CONVERSATION_STARTED` when the app server cloned some of a preset's repositories | The repositories the preset runner still clones itself; without it the runner clones every entry of `repos_config.json` |
 
 The SDK's `OpenHandsCloudWorkspace(local_agent_server_mode=True)` reads `SANDBOX_ID`, `SESSION_API_KEY`, and `AGENT_SERVER_PORT` from env vars automatically.
 
 ## Callback & Race Condition Handling
 
-- **Callback auth**: The completion endpoint (`/runs/{id}/complete`) uses standard API key auth — the per-user `OPENHANDS_API_KEY` passed into the sandbox is validated via `authenticate_request`, and ownership is verified against the run's parent automation.
+- **Callback auth**: The completion endpoint (`/runs/{id}/complete`) uses `authenticate_request`. Cloud runs use the per-user `OPENHANDS_API_KEY`; local runs use `AUTOMATION_CALLBACK_API_KEY` when configured (the service's local API key, not the agent-server session key). The authenticated user must own the run's parent automation.
 - **Optimistic locking**: Both callback endpoint and watchdog use `UPDATE ... WHERE status = 'RUNNING'` and check `CursorResult.rowcount` to handle races. Returns 409 on conflict.
-- **Sandbox cleanup**: On callback, sandbox is deleted in a fire-and-forget background task (unless `keep_alive=True`). On dispatch failure, the dispatcher deletes the sandbox immediately.
+- **Sandbox cleanup**: On callback (unless `keep_alive=True`), the sandbox keeps running for `AUTOMATION_SANDBOX_EVENT_FLUSH_GRACE_SECONDS` (default 35) so its agent server can post the conversation's last buffered events to the app server (it flushes a partial batch only after 30 s idle). The watchdog then deletes it once `automation_runs.sandbox_cleanup_due_at` passes; when `AUTOMATION_SANDBOX_CLEANUP_DELAY_SECONDS` > 0 it is paused after the grace period and deleted after the delay. With both at 0 it is deleted at once. On dispatch failure, the dispatcher deletes the sandbox immediately.
 
 ## Database
 
@@ -205,7 +252,7 @@ Supports **PostgreSQL** (cloud) and **SQLite** (local/self-hosted).
 | Config | `AUTOMATION_DB_HOST`, `AUTOMATION_DB_PORT`, etc. | `AUTOMATION_DB_URL=sqlite+aiosqlite:///path.db` |
 | Driver | asyncpg | aiosqlite |
 | Row locking | `FOR UPDATE SKIP LOCKED` | Skipped (single-process) |
-| Migrations | `alembic upgrade head` (manual) | Auto-run on startup |
+| Migrations | `alembic upgrade head`, or on startup with `AUTOMATION_RUN_MIGRATIONS_ON_STARTUP=true` | Auto-run on startup |
 
 ### Writing Migrations
 
@@ -237,6 +284,113 @@ def upgrade() -> None:
 
 - **Locking patterns**: `FOR UPDATE SKIP LOCKED` in scheduler/dispatcher — check `using_sqlite()` to skip on SQLite
 
+## Automation Visibility
+
+`automations.visibility` is `organization` (default) or `private`. A private
+automation is seen only by whoever may modify it (`_assert_can_manage`):
+holders of `manage_automations`, and the person it runs as.
+
+- `visible_to(user)` (`utils/visibility.py`) is the one filter. Every read of
+  an automation for a user goes through it: the list, `_get_org_automation`
+  (so a hidden automation is a 404 on every `/v1/{id}` route), the tag counts,
+  the KV store's user path, and a draft's `source_automation_id`.
+- Only an automation that runs as a person can be private. The create schemas
+  refuse `private` together with `run_as_user_id` (422), `PATCH` refuses it on
+  an automation that runs as a service account, and `POST /v1/{id}/run-as` to a
+  service account resets it to `organization`.
+- A draft whose body says `private` is hidden the same way
+  (`_draft_visible_to`), and its hidden test-run automation is kept as private
+  as the draft.
+- Not covered: a factory's `automation_count` includes private automations,
+  Git Sync exports them (see Git Sync), and the app server still lets org
+  members open a run's conversation by its link.
+
+## Factories
+
+A factory is a named group of automations: `factories` (`id`, `org_id`, `name`,
+timestamps) plus a nullable `automations.factory_id` (`ON DELETE SET
+NULL`). Zero factories is a valid state; there is no default factory.
+
+- Factories are addressed by id (`/v1/factories/{id}`), like automations. Names
+  need not be unique and there is no slug. A rename changes only `name`.
+- `id` is never reused. Other services keep it as a plain reference with no
+  foreign key, because their data lives in other databases.
+- Read routes need `view_automations`; creating, renaming and deleting a
+  factory, and *changing* an automation's factory, need `manage_automations`.
+  `authorize_factory_change` is the one check (403 without the permission, 404
+  for an unknown or other-org factory): `POST /v1`, `/v1/plugin-spec`,
+  `/v1/preset/prompt` and `/v1/preset/plugin` run it when `factory_id` is set,
+  `PATCH /v1/{id}` only when the value differs from the stored one (resending
+  it or `null` on an automation with no factory is not a change), and the draft
+  validators report it as a `factory_id_403`/`factory_id_404` error. Drafts store
+  `factory_id`, but their hidden test-run automation never gets it.
+- Membership gives an automation access to its factory's data, so the creator
+  exception of `_assert_can_manage` stops at the factory: any `PATCH` of an
+  automation that is in a factory needs `manage_automations`. A draft's hidden
+  test-run automation cannot be put in a factory (`PATCH` returns 409).
+- Re-enabling an installed template (`template` on a create endpoint) returns
+  the existing automation unchanged; if the request names a `factory_id` the
+  automation is not in, it is `409` rather than silently ignored. Move it with
+  `PATCH`.
+- Deleting a factory returns `409` while a live automation belongs to it.
+  Otherwise one transaction detaches its soft-deleted automations (through the
+  ORM, so the change audit records it) and removes the row with a single
+  conditional `DELETE ... WHERE NOT EXISTS (live member)`.
+- Assigning takes `lock_factory_for_assignment` right before the write, not
+  before the slow lookups: `FOR KEY SHARE` on PostgreSQL (conflicts with the
+  delete's `FOR UPDATE`, not with a rename), a no-op write on SQLite to take its
+  write lock. The delete-versus-assign race is tested with per-request sessions
+  (`race_client` in `tests/test_factories.py`); the shared-session `async_client`
+  cannot show it.
+- Git sync neither writes nor reads `factory_id`: a factory's id is
+  local to an install. The `PATCH` rule above is enforced at the API only. Git
+  sync, plugin refs and external tarball URLs are trusted as the source of an
+  automation's code, so whoever controls them controls what runs in a factory.
+
+### Factory references from other services
+
+Other services keep a factory's id as a plain reference with no foreign key,
+because their data lives in other databases. This service supplies the three
+things such a holder needs. The first consumer is worklogs (append-only logs
+scoped to a factory), which the OpenHands server stores and serves
+(OpenHands/enterprise#1297); nothing here is specific to them.
+
+- **Run token** (`utils/factory_token.py`): the dispatcher injects
+  `AUTOMATION_FACTORY_TOKEN` next to `AUTOMATION_KV_TOKEN`. It is an HS256 JWT
+  signed with a key derived from `AUTOMATION_SERVICE_KEY` by HKDF-SHA256 (zero
+  salt, 32 bytes, info `openhands-factory-run-token-v1`); the raw service key
+  never signs. Claims: `aud` `factory`, `org_id`, `factory_id`,
+  `automation_id`, `automation_name` (at most 256 characters), `run_id`, `iat`,
+  `exp` (24 hours by default; `AUTOMATION_FACTORY_TOKEN_TTL_SECONDS` changes it
+  and Enterprise reads only `exp`; keep it above the longest possible run). The
+  token is never stored, logged or put in `AUTOMATION_EVENT_PAYLOAD`. A run
+  keeps the factory named in its token until it expires, even if its automation
+  is moved to another factory mid-run, and even if the factory is deleted:
+  deleting a factory only needs no live members, so a RUNNING run of a
+  soft-deleted or moved automation can still write under the old id after the
+  `deleted` notification, until the receiver's orphan purge runs. A run
+  sends it as a Bearer token to a route of a service that accepts it, which
+  decides what the factory may do (Enterprise's worklog routes are the first).
+  The token carries the authority of the automation's code: whoever controls
+  what a factory member runs can use it. `PATCH` of a member needs
+  `manage_automations` (see Factories), but git sync, plugin refs and external
+  tarball URLs are trusted as the source of that code. A draft's hidden
+  test-run automation cannot be in a factory, so it never gets a token.
+  Only a service that holds the service key can verify it. The tests in
+  `tests/test_factory_token.py` commit the contract test vector that
+  Enterprise's tests also commit; if the two differ, the enterprise issue is
+  authoritative.
+- **Factory lookup**: `GET /v1/service/factories?org_id=&id=...` (up to 100
+  ids), authenticated with `X-Service-API-Key` like `usage_router`. It tells a
+  service that stores a factory id whether the factory exists.
+- **Delete notification**: so a service can remove its data for a deleted
+  factory. After a factory delete commits, `POST
+  {openhands_api_base_url}/api/service/orgs/{org_id}/factories/{factory_id}/deleted`
+  (`notify_factory_deleted`). Worklogs are the only consumer today. Any answer
+  but 204, or any failure to send, is a warning naming the org, the factory
+  and the URL; it never blocks the delete. Skipped in local mode. Enterprise's
+  maintenance task repairs a missed notification, so there is no retry queue.
+
 ## Preset-Based Automation Creation
 
 Presets are ready-to-use automation configurations where users provide arguments (like a prompt) instead of writing SDK scripts.
@@ -255,6 +409,8 @@ The `/v1/preset/prompt` endpoint allows creating automations by simply providing
    - `setup.sh` - SDK installation script
 4. Uploads the tarball to storage (creates `TarballUpload` record)
 5. Creates the `Automation` record referencing the internal upload
+
+Each run swaps in the current `main.py`, `setup.sh` and `finish_tool_hook.py`, so an automation created on an earlier release runs today's runner with its own prompt and repository configuration.
 
 #### Files
 
@@ -276,8 +432,40 @@ The `/v1/preset/prompt` endpoint allows creating automations by simply providing
 ### Notes
 
 - The `presets/` directory is excluded from ruff and pyright linting since it contains SDK code that runs in the sandbox, not application code
-- The generated tarball uses `python main.py` as the entrypoint and `setup.sh` as the setup script
-- Future presets (e.g., plugins) can be added as additional subdirectories under `openhands/automation/presets/`
+- Generated presets use `.venv/bin/python main.py` on POSIX (`.venv/Scripts/python.exe main.py` on Windows) as the entrypoint and `setup.sh` as the setup script
+- Prompt and plugin preset tarballs created on Windows also carry `presets/setup.py`, the Python counterpart of their `setup.sh`; keep the two in step
+- Prompt and plugin presets live in separate subdirectories under `openhands/automation/presets/`
+
+## Private Plugin Sources
+
+A plugin-spec automation (and a plugin preset pinned for a service account)
+can use a plugin from a private repository. The source names its credential
+with a `${NAME}` placeholder as the URL user name or password, for example
+`https://x-access-token:${GITHUB_TOKEN}@github.com/org/plugins.git`. It is
+stored and returned with the placeholder; literal credentials are rejected
+(`AutomationPluginSource.validate_source`), and so are placeholders anywhere
+else in the source or in `ref`.
+
+- Every fetch resolves `NAME` for the identity the automation runs as and
+  hands the SDK `LookupSecret` references, never a value
+  (`plugin_secrets.py`): the create and PATCH preflight, the dispatch preflight,
+  `validate_required_plugins`, and the agent server's `POST /api/plugins/fetch`
+  (fresh references, after the sandbox starts).
+- Local mode resolves through the agent server's secret store,
+  `/api/settings/secrets/{name}`; the agent server's own reference uses
+  `AUTOMATION_SANDBOX_AGENT_SERVER_URL` when set.
+- Cloud mode asks the app server for short-lived references,
+  `POST /api/service/users/{user_id}/orgs/{org_id}/secret-lookups` with the
+  service key. A server without that route answers 404 `Not Found`, and the
+  source is refused with "not supported on this deployment yet".
+- `missing_secret`, `auth_failed`, `invalid_source` and refused lookups are
+  permanent and disable the automation; an unreachable lookup is transient.
+  Errors name the secret, never its value.
+- A conversation-runner run then has the app server start its conversation
+  with the same plugin spec, placeholder included (`_conversation_start`). The
+  sandbox's agent server fills the placeholder from the conversation's secrets,
+  which the app server may scope to the agent profile, and uses the checkout
+  the fetch pinned.
 
 ## Catalog Bundles
 
@@ -292,7 +480,10 @@ path gained is the catalog contract the presets already had:
 - **`template` provenance** (`TemplateProvenance` in `schemas.py`), accepted by
   all three creation endpoints and stored under `preset_metadata["template"]`.
   `find_existing_template_automation` (`utils/templates.py`) is consulted first,
-  so enabling an entry twice returns the existing automation with a 200.
+  so a member enabling an entry twice gets their existing non-draft automation
+  back with a 200 (a draft test's hidden DRAFT artifact is not an install).
+  The lookup is per member (`created_by_user_id`), not per org: another
+  member enabling the same entry gets their own automation, running as them.
   `record_first_run_outcome` keys on the same value, so bundles get first-run
   telemetry for free.
 - **Preflight**: `POST /v1/validate` accepts `"endpoint": "/v1"`. It validates
@@ -305,95 +496,153 @@ clone; it fetches what it needs itself.
 
 ## Git Sync
 
-Local/self-hosted deployments can mirror their automations to a git repo for
-visibility, versioning, and backup — see issue #300. **Only active in local
-mode** (`AUTOMATION_AGENT_SERVER_URL` set): a single repo maps to a single
-agent server, which doesn't make sense for the multi-tenant SaaS deployment.
+Deployments can mirror automations to a git repo for visibility, versioning,
+and backup — see issue #300. Sync is **scoped to an organization**: each org
+syncs its own automations to its own repo, configured from the Git Sync page
+by an org admin/owner (`manage_automations`) and stored on that org's
+`automation_git_sync_org_config` row. Local mode is the same code path with
+exactly one org, the deterministic local org from `auth.py`'s
+`_get_local_user()`.
 
-- Configuring a repo is what enables sync — there is no separate feature
-  flag. The repo URL may come either from `AUTOMATION_GIT_SYNC_REPO_URL` or
-  from the Git Sync page, and nothing syncs until one is set. The background
-  loop and the `dirty` CRUD hook start in every local-mode deployment
-  (`is_git_sync_supported`), idle, so a repo configured from the UI syncs
-  without a restart. See `GitSyncSettings` in
-  `config.py` for the full list of env vars.
+- Configuring a repo is what enables sync for an org — there is no separate
+  feature flag. In local mode the repo URL may also come from
+  `AUTOMATION_GIT_SYNC_REPO_URL`; outside local mode the env-level repo URL,
+  token and encryption key are ignored (`base_git_sync_settings` in
+  `git_sync/config_override.py`), since a shared deployment must not sync
+  every org into one repo. The background loop and the `dirty` CRUD hook run
+  in every deployment, idle until an org is configured, so a repo configured
+  from the UI syncs without a restart. See `GitSyncSettings` in `config.py`
+  for the env vars.
+- The loop ticks every 15 s, reads every org's config, and runs a cycle for
+  the orgs that are enabled, have a positive interval and are due — their
+  interval has elapsed since their last success *or* failure, so a broken
+  repo isn't retried every tick. Orgs sync one after another within a tick.
+- **Cross-replica lease**: the cloud runs several replicas, each with the
+  loop, and none shares a disk. A cycle first claims the org's
+  `sync_started_at` with a conditional UPDATE and clears it in `finally`; a
+  replica that loses the race skips (`SyncCycleResult.skipped`). A crashed
+  cycle's lease expires after `max(300 s, 5 × git timeout)`. `GET /status`
+  reads the same column for `sync_in_progress`, so every replica reports the
+  same thing, and `POST /sync` returns `triggered: false` while it is live —
+  that cycle covers everything the new one would.
+- Each org's checkout lives at `{workspace_base}/git-sync/{org_id}` (local
+  mode keeps the historical `{workspace_base}/git-sync`, or
+  `AUTOMATION_GIT_SYNC_LOCAL_WORKDIR`). It is a cache: cloud pods have no
+  persistent disk, so a fresh pod re-clones on its first cycle.
 - Each automation is stored under `{git_sync_path}/{slug}/` as `automation.yaml`
   (metadata) plus its tarball contents extracted under `tarball/**`. Those are
   the only paths the exporter owns (`is_generated_path`): other files committed
   in the same directory are left alone. `automation.yaml` carries a
   `tarball_executables` list when any tarball member is executable, since the
   extracted files are committed as plain content and the mode would otherwise
-  be lost on the way back in.
+  be lost on the way back in. Slugs are unique per org
+  (`AutomationGitSyncState`, `(org_id, slug)`), not globally.
+- Plugin-spec automations also store `plugin_spec` (source, config and pinned required plugins) in `automation.yaml`, with `plugin-spec://runtime` as the source marker and no tarball files. Import validates the stored shape; execution preflight still fetches the manifest and validates its config schema using the run identity. Existing profile and secret references must be available on the destination. Older exports missing the spec are repaired from the live record on the next sync.
 - `git_sync_path` is validated by `normalize_git_sync_path`: repo-relative, no
   `..`, no leading/trailing slashes, never empty. It is joined onto the local
   checkout and passed to `git add -- <path>`, and each slug directory under it
   is pruned during export, so a traversing value would delete host directories.
 - `git_sync/router.py` exposes `GET /v1/git-sync/status`,
   `PUT /v1/git-sync/config`, `POST /v1/git-sync/sync` (manual trigger), and
-  `POST /v1/git-sync/check`.
+  `POST /v1/git-sync/check`. Every endpoint acts on the caller's org
+  (`user.org_id`); status needs `view_automations`, the rest
+  `manage_automations`.
 - `POST /v1/git-sync/check` takes the same body as `PUT /config` and reports
   whether *that* configuration can reach its repo, without saving it or
   syncing: `resolve_candidate_git_sync_settings` merges the update in memory,
   and `check_remote_access` runs a single `git ls-remote`. Keep it that way —
   validating by running a cycle would clone, import whatever the repo holds
-  into the local automations, and push every dirty automation to a URL nobody
+  into the org's automations, and push every dirty automation to a URL nobody
   has vetted yet, which for a mistyped URL is the damage rather than the
   diagnosis. It proves read access only: a token with no write scope passes
   and still fails at push time, and the encryption key is never exercised. A
   branch that doesn't exist yet is reported as `branch_exists: false`, not a
   failure — the first cycle creates it. A bad configuration comes back as
   `200 {"ok": false, "detail": ...}`, since the request itself succeeded.
-- **Sync is manual by default**: the interval defaults to `0`, meaning a
+- **Sync is manual by default**: an org's interval defaults to `0`, meaning a
   cycle runs only when `POST /v1/git-sync/sync` is called. Set a positive
   `interval_seconds` via `PUT /v1/git-sync/config` (the UI) to also sync
   automatically. Unlike every other git-sync setting it has **no environment
-  variable** — it is runtime-only config, stored with the other overrides
-  (see `DEFAULT_SYNC_INTERVAL_SECONDS` in `git_sync/config_override.py`).
-  The background loop always runs so a newly-set interval takes effect
-  without a restart; while the interval is 0 it idles without syncing.
-  Either way one cycle is the same bidirectional pull → import → export →
-  push; there's no way to run a single direction.
+  variable** — it is runtime-only config, stored with the org's other
+  overrides (see `DEFAULT_SYNC_INTERVAL_SECONDS` in
+  `git_sync/config_override.py`). The background loop always runs so a
+  newly-set interval takes effect without a restart. Either way one cycle is
+  the same bidirectional pull → import → export → push; there's no way to run
+  a single direction.
 - Conflict policy: an automation is marked `dirty` (in `AutomationGitSyncState`)
   on every create/update/delete via the API; the sync loop treats a dirty
   automation as authoritative over a conflicting git-side change for the same
-  cycle — the VM always wins until its change has been pushed. The import skips
-  a dirty slug and the export then compares against what is actually on disk,
-  not against `state.content_hash`: a git-side edit leaves the DB row untouched,
-  so a hash comparison would skip the write and strand the two versions.
+  cycle — the service always wins until its change has been pushed. The import
+  skips a dirty slug and the export then compares against what is actually on
+  disk, not against `state.content_hash`: a git-side edit leaves the DB row
+  untouched, so a hash comparison would skip the write and strand the two
+  versions.
+- **Keeping activation local**: with an org's `keep_activation_local` on
+  (`PUT /v1/git-sync/config`; default off, env default
+  `AUTOMATION_GIT_SYNC_KEEP_ACTIVATION_LOCAL`), whether an automation is ACTIVE
+  or INACTIVE stays out of the repo. A change that only switches it on or off
+  (`mark_git_sync_dirty(..., activation_only=True)`: the PATCH toggle and the
+  automatic disables) does not mark it dirty; the export omits `enabled` and
+  `state`; and the import keeps an existing automation's status and starts a
+  new folder INACTIVE, whatever the YAML says. Drafts are exempt from all
+  three: DRAFT exports, imports and validates as before. Turning the option
+  off marks the org's automations dirty, so the next cycle writes their
+  current status back; turning it on rewrites nothing, and activation lines
+  already in the repo are ignored until that automation is next exported.
 - Automations that predate git sync being switched on have no state row, and the
   export only reads dirty ones. `_backfill_missing_states` creates them (dirty)
-  at the start of every cycle, so the first sync exports everything rather than
-  reporting success against an empty repo.
-- Automations created directly in git (e.g. via a PR) are imported and
-  stamped with the deterministic local-mode user/org IDs from `auth.py`'s
-  `_get_local_user()`.
-- **Encryption**: set `AUTOMATION_GIT_SYNC_ENCRYPTION_KEY` to encrypt file
-  contents (via the SDK's Fernet-based `Cipher`, same primitive as the KV
-  store) before they're committed. Reading a repo written before encryption
-  was turned on still works — plaintext files pass through unchanged.
-- **Runtime config**: `PUT /v1/git-sync/config` reconfigures or pauses/resumes
-  an already-running sync (repo/branch/path/token/encryption key/author)
+  for the org at the start of every cycle, so the first sync exports everything
+  rather than reporting success against an empty repo.
+- Automations created directly in git (e.g. via a PR) are imported into the org
+  and stamped with the user who last saved the org's Git Sync config
+  (`configured_by_user_id`), who is also their `created_by_user_id`. They run
+  as that user — in cloud mode that means minting their API key, so they must
+  stay a member of the org; re-saving the config re-stamps the owner. Local mode falls back to `_get_local_user()`.
+  Outside local mode an org row that was never saved from the UI has no such
+  user, so new directories are skipped (logged) while already-synced
+  automations keep updating. Anything pushed to the configured repo becomes an
+  automation that runs under that user: treat write access to the repo like
+  admin access to the org.
+- Known limit: Git Sync updates do not check `run_as_kind`. A push to the repo
+  can enable an automation that runs as a service account, or change its plugin
+  refs, and the automation then runs with the service account's API key. The
+  `manage_automations` check covers the API only.
+- Known limit: Git Sync ignores `visibility`. A private automation is exported
+  to the org's repository like any other, and an automation imported from the
+  repository is visible to the organization.
+- **Encryption**: set the org's encryption key (or, in local mode,
+  `AUTOMATION_GIT_SYNC_ENCRYPTION_KEY`) to encrypt file contents (via the
+  SDK's Fernet-based `Cipher`, same primitive as the KV store) before they're
+  committed. Reading a repo written before encryption was turned on still
+  works — plaintext files pass through unchanged. Setting, changing or
+  clearing the key via `PUT /v1/git-sync/config` marks every synced
+  automation dirty (`apply_git_sync_config_override`), and the export treats
+  a plaintext file as stale while a key is set, so the next cycle rewrites
+  them all in one commit instead of leaving HEAD readable.
+- **Runtime config**: `PUT /v1/git-sync/config` configures, reconfigures or
+  pauses/resumes the org's sync (repo/branch/path/token/encryption key/author)
   without a restart, via `git_sync/config_override.py` (overrides stored as
-  JSON in `automation_service_metadata`). Setting a repo URL there enables
-  sync without a restart; only a deployment that can't sync at all (not local
-  mode) is refused, on both the config endpoint (409) and the manual trigger
-  (503).
+  JSON on the org's `automation_git_sync_org_config` row). Setting a repo URL
+  there enables sync without a restart. It is refused with a 409 when another
+  org already syncs the same repository, branch and path — each org's export
+  writes `{path}/{slug}/` and its import reads every directory there, so the
+  two would import each other's automations. That check is a read followed
+  by a write, so on PostgreSQL the request first takes a transaction-scoped
+  advisory lock on the repo identity (`lock_repo_identity`); a concurrent
+  save of the same repo by another org waits for the commit and then sees
+  the row. It is refused with a 503 when no wrapping secret is available
+  (below). `POST /sync` returns 503 while the org's sync
+  is not enabled.
 - The token and encryption key in that blob are encrypted at rest by
-  `git_sync/secret_store.py`, wrapped with `AUTOMATION_KV_SECRET` when the
-  deployment sets one and otherwise with a key generated into a 0600 file
-  under the workspace. If neither can be obtained, `PUT /config` fails with a
-  503 rather than storing the secret in the clear.
+  `git_sync/secret_store.py`, wrapped with `AUTOMATION_GIT_SYNC_SECRET`,
+  falling back to `AUTOMATION_KV_SECRET`, and in local mode only to a key
+  generated into a 0600 file under the workspace. Cloud mode requires one of
+  the env secrets: replicas don't share a disk, so a per-pod key file would
+  make a token stored by one pod unreadable on the others. If no key can be
+  obtained, `PUT /config` fails with a 503 rather than storing the secret in
+  the clear.
 - `GET /v1/git-sync/status` also reports `last_error`/`last_error_at` from
-  the most recent failed cycle, cleared on the next successful one.
-- **In-flight cycles**: a cycle writes its outcome only when it ends, so
-  `/status` also reports `sync_in_progress`/`sync_started_at` — otherwise a
-  caller can't tell a running sync from one that never started, and a cycle
-  the periodic loop began is invisible to the UI. The flag is in-process
-  state (`get_sync_started_at`), scoped like the `_sync_cycle_lock` it
-  shadows: a crash mid-cycle can't strand it the way a persisted flag would.
-  `POST /v1/git-sync/sync` returns `triggered: false` instead of scheduling
-  when one is already running — that cycle covers everything the new one
-  would, and the lock would only queue it behind anyway.
+  the org's most recent failed cycle, cleared on the next successful one.
 
 ## Stream Sources
 
@@ -485,11 +734,25 @@ and `app.py` version lines.
 
 ### SDK dependency bumps
 
-When bumping `openhands-sdk` / `openhands-workspace` pins:
+The `bump-pins` workflow (`.github/workflows/bump-pins.yml`, a caller of the
+reusable workflow in `OpenHands/release-actions`) opens a `fix: bump SDK to <ver>`
+PR from the `bump-pins` branch when a newer SDK release is on PyPI, and rebuilds
+that branch when the next one is. Run it by hand from the Actions tab if needed.
+
+To bump the `openhands-sdk` / `openhands-workspace` pins by hand instead:
 1. Update both versions in `pyproject.toml` dependencies.
 2. Run `uv lock` to regenerate `uv.lock`.
 3. Open a Conventional Commit PR (e.g. `fix: bump SDK to <ver>`) and squash-merge it —
    release-please handles the version bump and release.
-4. After the release publishes, update `AUTOMATION_SHA` in the deploy repo:
-   - `.github/workflows/deploy.yaml`
-   - `.github/workflows/deploy-automation.yaml`
+
+## SDK 1.63 dependency compatibility
+
+- Keep LiteLLM `>=1.108.3,<1.109` with SDK/workspace 1.63: LiteLLM 1.109
+  removed `litellm.llms.openai.chat.gpt_5_transformation`, which SDK imports
+  during startup. Keep the security floor `filelock>=4.2.1` when resolving.
+- SDK 1.63 requires Pydantic >=2.14.3. Its TypeAdapter uses TypeForm; use
+  pyright >=1.1.414 rather than ignoring Trigger argument errors or forcing
+  an incompatible Pydantic downgrade. Explicit TTLCache constructor generics
+  keep cachetools inference consistent with that checker.
+- All-files pre-commit launches multiple pyright processes. On memory-constrained
+  hosts, run whole-project `uv run pyright` once and lint checks sequentially.
