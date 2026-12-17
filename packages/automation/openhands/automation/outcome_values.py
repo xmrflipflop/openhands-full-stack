@@ -7,13 +7,17 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 
+from openhands.automation.utils.time import to_utc
+
 
 # Persisted factory registries and parser configs depend on this cap; lowering it
 # would make existing saved outcome definitions invalid.
 MAX_OUTCOME_KEYS = 50
 MAX_OUTCOME_PAYLOAD_BYTES = 64 * 1024
 MAX_OUTCOME_STRING_LENGTH = 2048
+MAX_OUTCOME_STREAM_NAME_LENGTH = 50
 OUTCOME_KEY_PATTERN = r"^[a-zA-Z0-9_.-]+$"
+OUTCOME_STREAM_NAME_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 # Reserved for metrics the platform computes itself; users and agents may not
 # register or submit them.
 RESERVED_OUTCOME_KEY_PREFIX = "platform."
@@ -58,6 +62,14 @@ def validate_outcome_key(key: str) -> str:
     return key
 
 
+def validate_outcome_stream_name(stream_name: str) -> str:
+    if len(stream_name) > MAX_OUTCOME_STREAM_NAME_LENGTH or not re.fullmatch(
+        OUTCOME_STREAM_NAME_PATTERN, stream_name
+    ):
+        raise ValueError(f"Invalid outcome stream name: {stream_name!r}")
+    return stream_name
+
+
 def normalize_outcome_dimensions(dimensions: dict[str, str]) -> dict[str, str]:
     """Check dimensions and return them with sorted keys, one form per set."""
     if len(dimensions) > MAX_OUTCOME_DIMENSIONS:
@@ -96,11 +108,15 @@ def validate_outcome_datetime(value: Any, key: str) -> datetime:
     if not isinstance(value, str):
         raise ValueError(f"Outcome value '{key}' is not an ISO datetime string")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError(
             f"Outcome value '{key}' is not an ISO datetime string"
         ) from exc
+    try:
+        return to_utc(parsed)
+    except ValueError as exc:
+        raise ValueError(f"Outcome value '{key}': {exc}") from None
 
 
 def _validate_json_value(value: Any, key: str) -> Any:

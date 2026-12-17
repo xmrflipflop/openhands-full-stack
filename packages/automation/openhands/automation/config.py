@@ -212,7 +212,8 @@ class SandboxSettings(BaseSettings):
         AUTOMATION_SANDBOX_POLL_INTERVAL: Status check interval (default: 5)
         AUTOMATION_SANDBOX_READY_TIMEOUT: Max wait for ready (default: 300)
         AUTOMATION_SANDBOX_PROVISION_MAX_ATTEMPTS: Sandboxes tried per run when
-            one fails to start before the entrypoint runs; 1 disables retries
+            one fails to start, or the sandbox API or key mint fails
+            transiently, before the entrypoint runs; 1 disables retries
             (default: 3)
         AUTOMATION_SANDBOX_PROVISION_RETRY_DELAY: Base delay in seconds before
             the next attempt, doubled per attempt with +/-50% jitter
@@ -603,9 +604,14 @@ class ServiceSettings(BaseSettings):
 
         # Auth
         AUTOMATION_SERVICE_KEY: Service key for SaaS API (required in cloud mode)
+        AUTOMATION_RUNTIME_TIMEOUT_POLICY_ENABLED: Set to false to use only
+            deployment timeouts. Enabled by default for workers configured with
+            an app service key. Local mode always uses deployment timeouts.
         AUTOMATION_FACTORY_TOKEN_TTL_SECONDS: Lifetime of the factory run token
             (default: 86400, the shared contract's 24 hours). Keep it above the
             longest possible run, or the token expires mid-run.
+        AUTOMATION_FACTORY_SPEC_MAX_AUTOMATIONS: Maximum factory automations a factory
+            spec preflight accepts (default: 20).
         AUTOMATION_WEBHOOK_SECRET: Webhook signature secret (optional)
         AUTOMATION_OPENHANDS_API_BASE_URL: OpenHands API URL (default: https://app.all-hands.dev)
 
@@ -744,9 +750,24 @@ class ServiceSettings(BaseSettings):
     # Required in cloud mode, not needed in local mode.
     service_key: str = ""
 
+    # Discover installation-wide timeout overrides from the configured app API.
+    # Keep false as a deployment-level opt-out.
+    runtime_timeout_policy_enabled: bool = True
+
+    @property
+    def uses_runtime_timeout_policy(self) -> bool:
+        return (
+            self.runtime_timeout_policy_enabled
+            and not self.is_local_mode
+            and bool(self.service_key)
+        )
+
     # Lifetime of AUTOMATION_FACTORY_TOKEN. Enterprise checks only `exp`, so
     # this can change without a contract change.
     factory_token_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
+
+    # Maximum factory automations allowed in one factory spec preflight.
+    factory_spec_max_automations: int = Field(default=20, ge=1)
 
     # Public base URL where this service is reachable (without /api/automation).
     # Example: https://app.all-hands.dev or https://domain/acmecorp

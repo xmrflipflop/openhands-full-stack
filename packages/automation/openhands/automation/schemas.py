@@ -49,6 +49,11 @@ from openhands.automation.providers import (
     verifier_schemes,
 )
 from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    MAX_BUDGET_PER_RUN_DESCRIPTION,
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.cron import (
     validate_cron_schedule as validate_cron_schedule_value,
     validate_timezone_name,
@@ -610,6 +615,7 @@ class CreateAutomationRequest(BaseModel):
         default=None,
         description="Agent profile selected for this automation.",
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     name: str = Field(..., min_length=1, max_length=500)
     description: str | None = Field(default=None, max_length=2000)
@@ -764,6 +770,10 @@ class CreateAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
+        if conflict := max_budget_per_run_conflict(
+            self.max_budget_per_run, trigger=self.trigger
+        ):
+            raise ValueError(conflict)
         return self
 
 
@@ -813,6 +823,15 @@ class UpdateAutomationRequest(BaseModel):
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description="Agent profile selected for this automation.",
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            f"{MAX_BUDGET_PER_RUN_DESCRIPTION} Omit to leave it unchanged; null "
+            "removes it. Runs already created keep the cap they were created with."
+        ),
     )
     visibility: AutomationVisibility | None = Field(
         default=None, description=VISIBILITY_DESCRIPTION
@@ -1354,6 +1373,7 @@ class TelemetryConsentResponse(BaseModel):
 
 class AutomationResponse(BaseModel):
     agent_profile_id: uuid.UUID | None = None
+    max_budget_per_run: float | None = None
     id: uuid.UUID
     user_id: uuid.UUID
     run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
@@ -1367,9 +1387,12 @@ class AutomationResponse(BaseModel):
     prompt: str | None
     preset_metadata: dict | None = None
     plugin_spec: dict | None = None
+    factory_spec_automation_key: str | None = None
+    factory_spec_metadata: dict[str, Any] | None = None
     trigger: dict
     observability_associations: dict[str, str] | None = None
     outcome_parsers: list[OutcomeParserDefinition] | None = None
+    outcome_stream_name: str | None = None
     tags: list[str] = Field(default_factory=list)
     factory_id: uuid.UUID | None = None
     tarball_path: str
@@ -1503,6 +1526,10 @@ class FactoryUpdate(BaseModel):
 class FactoryResponse(BaseModel):
     id: uuid.UUID
     name: str
+    description: str | None = None
+    spec_identifier: str | None = None
+    spec_metadata: dict[str, Any] | None = None
+    spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
@@ -1663,6 +1690,8 @@ class AutomationRunResponse(BaseModel):
     deferred_until: UtcDatetime | None = None
     conversation_id: str | None
     cost: float | None = None
+    # The cap the run was created with; null for an uncapped run.
+    max_budget_per_run: float | None = None
     timeout_at: UtcDatetime | None
     sandbox_id: str | None
     bash_command_id: str | None = None
@@ -1767,6 +1796,15 @@ class TriggerCapabilities(_SetupContractModel):
     event: EventCapabilities | None = None
 
 
+class EventOption(_SetupContractModel):
+    """Human-readable metadata for a key accepted by an event trigger."""
+
+    key: str
+    label: str
+    group: str
+    kind: Literal["event", "pattern"]
+
+
 class CapabilitiesResponse(_SetupContractModel):
     """What this deployment supports, discovered before a setup form renders."""
 
@@ -1793,6 +1831,10 @@ class CapabilitiesResponse(_SetupContractModel):
             "Event key patterns per offered event source, for each source "
             "that publishes a catalog. A source missing here accepts any key."
         ),
+    )
+    event_options_by_source: dict[str, list[EventOption]] = Field(
+        default_factory=dict,
+        description="Display metadata for known event keys, scoped to offered sources.",
     )
     triggers: TriggerCapabilities
     features: list[str]
