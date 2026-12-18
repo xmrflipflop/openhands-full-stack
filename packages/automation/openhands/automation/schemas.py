@@ -37,7 +37,8 @@ from openhands.automation.outcome_shapes import TableColumn, check_table_columns
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
     OutcomeGrain,
-    OutcomeSemantics,
+    OutcomeKind,
+    OutcomeReporting,
     OutcomeShape,
     OutcomeValueType,
     validate_outcome_key,
@@ -1424,22 +1425,50 @@ class AutomationListResponse(BaseModel):
 
 
 class OutcomeKeyDefinition(BaseModel):
-    """A registered outcome key. Grows by optional fields, never by reshaping."""
+    """A registered outcome key.
+
+    To change this model, add an optional field with a default, or bump
+    ``contract``. A reshape needs a contract number, a fixture of the old shape
+    in ``tests/test_outcome_key_contract.py``, and a rule for keys of the old
+    contract. The schema snapshot test fails until you do one of them.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     value_type: OutcomeValueType = Field(alias="type")
-    semantics: OutcomeSemantics = Field(
-        default="increment",
+    # Keys are stored with exclude_defaults=True, so contract 0 is stored as no
+    # field at all. The default must stay 0: changing it would change the
+    # contract of every stored key.
+    contract: int = Field(
+        default=0,
+        strict=True,
         description=(
-            "increment: every fact counts, which is how keys worked before "
-            "semantics existed. total: a fact is the total for one period, and "
-            "the latest report for a period replaces earlier ones."
+            "The contract version of this key. 0 is the alpha shape, and a stored "
+            "key with no contract is contract 0. The service writes contract 1. A "
+            "request may send 0 or 1."
+        ),
+    )
+    reporting: OutcomeReporting = Field(
+        default="events",
+        description=(
+            "How the plugin reports the number. events: one fact for each event, "
+            "and every fact counts. periods: one number for each period, and the "
+            "latest report for a period replaces earlier ones."
+        ),
+    )
+    kind: OutcomeKind = Field(
+        default="flow",
+        description=(
+            "What the number means. flow: an amount that happened, so amounts add "
+            "up over time. level: a reading of how much exists at a time, so "
+            "readings do not add up over time."
         ),
     )
     grain: OutcomeGrain | None = Field(
         default=None,
-        description="The period size of a total. Required for a total, and only then.",
+        description=(
+            "The period size of a key reported by period. Required then, and only then."
+        ),
     )
     shape: OutcomeShape | None = Field(
         default=None,
@@ -1453,16 +1482,37 @@ class OutcomeKeyDefinition(BaseModel):
         description="The columns of a table.v1 key. Required for it, and only then.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_semantics(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "semantics" in data:
+            raise ValueError(
+                "semantics was replaced by reporting and kind. "
+                "A total is reporting: periods"
+            )
+        return data
+
+    @field_validator("contract")
+    @classmethod
+    def check_contract(cls, value: int) -> int:
+        if value not in (0, 1):
+            raise ValueError(f"This release does not support contract {value}")
+        return value
+
     @model_validator(mode="after")
-    def check_semantics(self) -> "OutcomeKeyDefinition":
+    def check_reporting_and_kind(self) -> "OutcomeKeyDefinition":
         self._check_shape()
-        if self.semantics == "total":
+        if self.kind == "level" and self.value_type != "number":
+            raise ValueError("A level must be a number")
+        if self.reporting == "periods":
             if self.grain is None:
-                raise ValueError("A total needs a grain: hour, day, week or month")
+                raise ValueError(
+                    "A key reported by period needs a grain: hour, day, week or month"
+                )
             if self.value_type != "number":
-                raise ValueError("A total must be a number")
+                raise ValueError("A key reported by period must be a number")
         elif self.grain is not None:
-            raise ValueError("grain applies only to a total")
+            raise ValueError("grain applies only to a key reported by period")
         return self
 
     def _check_shape(self) -> None:
@@ -1472,11 +1522,27 @@ class OutcomeKeyDefinition(BaseModel):
             return
         if self.value_type != "json":
             raise ValueError("A shape applies only to a json key")
-        if self.semantics != "increment":
-            raise ValueError("A key with a shape must use increment semantics")
+        if self.reporting != "events" or self.kind != "flow":
+            raise ValueError(
+                "A key with a shape must be a flow reported for each event"
+            )
         if self.columns is None:
             raise ValueError("A table.v1 key needs columns")
         check_table_columns(self.columns)
+
+
+class UnsupportedOutcomeKey(BaseModel):
+    """A stored outcome key this release cannot read."""
+
+    key: str
+    contract: int | None = Field(
+        default=None,
+        description=(
+            "The contract the stored key declares: 0 when it declares none. "
+            "None when the stored value is not an integer."
+        ),
+    )
+    reason: str
 
 
 class FactoryCreate(BaseModel):
@@ -1531,6 +1597,13 @@ class FactoryResponse(BaseModel):
     spec_metadata: dict[str, Any] | None = None
     spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+    unsupported_outcome_keys: list[UnsupportedOutcomeKey] = Field(
+        default_factory=list,
+        description=(
+            "Stored keys this release cannot read. Their facts stay listable. "
+            "Submits and aggregate reads on them are refused."
+        ),
+    )
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
     )
