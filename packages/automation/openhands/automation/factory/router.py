@@ -24,7 +24,12 @@ from openhands.automation.factory.spec_protection import (
     assert_direct_factory_edit_allowed,
 )
 from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
-from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
+from openhands.automation.outcome_key_registry import OutcomeKeys
+from openhands.automation.outcome_values import (
+    CURRENT_OUTCOME_CONTRACT,
+    MAX_OUTCOME_KEYS,
+    validate_outcome_key,
+)
 from openhands.automation.schemas import (
     FactoryCreate,
     FactoryListResponse,
@@ -62,6 +67,7 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
 
 
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
+    outcome_keys = OutcomeKeys.read(factory.outcome_keys)
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
@@ -69,7 +75,8 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
         spec_identifier=factory.spec_identifier,
         spec_metadata=factory.spec_metadata,
         spec_managed=factory.spec_metadata is not None,
-        outcome_keys=_outcome_key_definitions(factory),
+        outcome_keys=outcome_keys.supported,
+        unsupported_outcome_keys=outcome_keys.unsupported,
         automation_count=automation_count,
         created_at=factory.created_at,
         updated_at=factory.updated_at,
@@ -131,11 +138,15 @@ def _outcome_keys(factory: Factory) -> dict[str, dict[str, Any]]:
     return dict(factory.outcome_keys or {})
 
 
-def _outcome_key_definitions(factory: Factory) -> dict[str, OutcomeKeyDefinition]:
-    return {
-        key: OutcomeKeyDefinition.model_validate(spec)
-        for key, spec in _outcome_keys(factory).items()
-    }
+def _stored_definition(definition: OutcomeKeyDefinition) -> dict[str, Any]:
+    """The form a key is stored in. The service stamps the current contract."""
+    return definition.model_copy(
+        update={"contract": CURRENT_OUTCOME_CONTRACT}
+    ).model_dump(by_alias=True, exclude_defaults=True)
+
+
+def _same_meaning(a: OutcomeKeyDefinition, b: OutcomeKeyDefinition) -> bool:
+    return a.model_copy(update={"contract": 0}) == b.model_copy(update={"contract": 0})
 
 
 def _checked_outcome_key(key: str) -> str:
@@ -246,7 +257,7 @@ async def create_factory(
         org_id=user.org_id,
         name=data.name,
         outcome_keys={
-            key: definition.model_dump(by_alias=True, exclude_defaults=True)
+            key: _stored_definition(definition)
             for key, definition in data.outcome_keys.items()
         },
     )
@@ -319,7 +330,7 @@ async def get_factory_outcome_keys(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> dict[str, OutcomeKeyDefinition]:
     factory = await get_org_factory(session, user.org_id, factory_id)
-    return _outcome_key_definitions(factory)
+    return OutcomeKeys.read(factory.outcome_keys).supported
 
 
 @router.put("/{factory_id}/outcome-keys/{key}")
@@ -334,21 +345,22 @@ async def put_factory_outcome_key(
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
     assert_direct_factory_edit_allowed(factory)
     keys = _outcome_keys(factory)
-    current = OutcomeKeyDefinition.model_validate(keys[key]) if key in keys else None
-    if (
-        current is not None
-        and current != data
-        and await factory_outcome_key_in_use(session, factory.id, key)
-    ):
+    current = (
+        OutcomeKeys.read({key: keys[key]}).supported.get(key) if key in keys else None
+    )
+    unreadable = key in keys and current is None
+    changed = unreadable or (current is not None and not _same_meaning(current, data))
+    if changed and await factory_outcome_key_in_use(session, factory.id, key):
         raise _key_conflict(key)
-    if current is None and len(keys) >= MAX_OUTCOME_KEYS:
+    if key not in keys and len(keys) >= MAX_OUTCOME_KEYS:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "Too many outcome keys"
         )
-    keys[key] = data.model_dump(by_alias=True, exclude_defaults=True)
-    factory.outcome_keys = keys
-    await session.flush()
-    await session.refresh(factory)
+    if changed or current is None:
+        keys[key] = _stored_definition(data)
+        factory.outcome_keys = keys
+        await session.flush()
+        await session.refresh(factory)
     count = await _count_live(session, factory.id)
     return factory_response(factory, count)
 
