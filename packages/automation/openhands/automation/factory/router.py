@@ -11,6 +11,8 @@ from typing import Any, Literal
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import (
@@ -23,12 +25,24 @@ from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
 )
-from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
-from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
+from openhands.automation.models import (
+    Automation,
+    AutomationOutcomeValue,
+    Factory as FactoryRow,
+    FactoryPage as FactoryPageRow,
+)
+from openhands.automation.outcome_key_registry import OutcomeKeys
+from openhands.automation.outcome_values import (
+    CURRENT_OUTCOME_CONTRACT,
+    MAX_OUTCOME_KEYS,
+    validate_outcome_key,
+)
 from openhands.automation.schemas import (
+    Factory,
     FactoryCreate,
     FactoryListResponse,
-    FactoryResponse,
+    FactoryPage,
+    FactoryPageUpdate,
     FactoryUpdate,
     OutcomeKeyDefinition,
 )
@@ -42,10 +56,10 @@ _require_manage_automations = require_permission("manage_automations")
 
 
 def _live_automation_count():
-    """Count of live automations, correlated to the outer Factory."""
+    """Count of live automations, correlated to the outer FactoryRow."""
     return (
         select(func.count(Automation.id))
-        .where(Automation.factory_id == Factory.id, Automation.deleted_at.is_(None))
+        .where(Automation.factory_id == FactoryRow.id, Automation.deleted_at.is_(None))
         .scalar_subquery()
     )
 
@@ -61,35 +75,22 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
-def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
-    return FactoryResponse(
-        id=factory.id,
-        name=factory.name,
-        description=factory.description,
-        spec_identifier=factory.spec_identifier,
-        spec_metadata=factory.spec_metadata,
-        spec_managed=factory.spec_metadata is not None,
-        outcome_keys=_outcome_key_definitions(factory),
-        automation_count=automation_count,
-        created_at=factory.created_at,
-        updated_at=factory.updated_at,
-    )
-
-
 async def get_org_factory(
     session: AsyncSession,
     org_id: uuid.UUID,
     factory_id: uuid.UUID,
     *,
     lock: Literal["update", "key_share"] | None = None,
-) -> Factory:
+) -> FactoryRow:
     """Fetch a factory of the caller's org by id, or raise 404.
 
     ``lock`` takes a row lock on PostgreSQL: ``"update"`` for a delete,
     ``"key_share"`` for an assignment. They conflict with each other, but
     ``"key_share"`` does not block a rename.
     """
-    query = select(Factory).where(Factory.org_id == org_id, Factory.id == factory_id)
+    query = select(FactoryRow).where(
+        FactoryRow.org_id == org_id, FactoryRow.id == factory_id
+    )
     if lock == "update" and not using_sqlite():
         query = query.with_for_update()
     elif lock == "key_share" and not using_sqlite():
@@ -127,15 +128,19 @@ async def factory_outcome_key_in_use(
     )
 
 
-def _outcome_keys(factory: Factory) -> dict[str, dict[str, Any]]:
+def _outcome_keys(factory: FactoryRow) -> dict[str, dict[str, Any]]:
     return dict(factory.outcome_keys or {})
 
 
-def _outcome_key_definitions(factory: Factory) -> dict[str, OutcomeKeyDefinition]:
-    return {
-        key: OutcomeKeyDefinition.model_validate(spec)
-        for key, spec in _outcome_keys(factory).items()
-    }
+def _stored_definition(definition: OutcomeKeyDefinition) -> dict[str, Any]:
+    """The form a key is stored in. The service stamps the current contract."""
+    return definition.model_copy(
+        update={"contract": CURRENT_OUTCOME_CONTRACT}
+    ).model_dump(by_alias=True, exclude_defaults=True)
+
+
+def _same_meaning(a: OutcomeKeyDefinition, b: OutcomeKeyDefinition) -> bool:
+    return a.model_copy(update={"contract": 0}) == b.model_copy(update={"contract": 0})
 
 
 def _checked_outcome_key(key: str) -> str:
@@ -221,10 +226,10 @@ async def lock_factory_for_assignment(
         return
     if using_sqlite():
         result = await session.execute(
-            update(Factory)
-            .where(Factory.org_id == org_id, Factory.id == factory_id)
-            .values(updated_at=Factory.updated_at)
-            .returning(Factory.id)
+            update(FactoryRow)
+            .where(FactoryRow.org_id == org_id, FactoryRow.id == factory_id)
+            .values(updated_at=FactoryRow.updated_at)
+            .returning(FactoryRow.id)
             .execution_options(synchronize_session=False)
         )
         if result.first() is None:
@@ -240,20 +245,20 @@ async def create_factory(
     data: FactoryCreate,
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     """Create a factory. A fresh install has none."""
-    factory = Factory(
+    factory = FactoryRow(
         org_id=user.org_id,
         name=data.name,
         outcome_keys={
-            key: definition.model_dump(by_alias=True, exclude_defaults=True)
+            key: _stored_definition(definition)
             for key, definition in data.outcome_keys.items()
         },
     )
     session.add(factory)
     await session.flush()
     await session.refresh(factory)
-    return factory_response(factory, 0)
+    return Factory.from_factory(factory, 0)
 
 
 @router.get("")
@@ -266,19 +271,21 @@ async def list_factories(
     """List the org's factories with their live automation counts."""
     total = (
         await session.scalar(
-            select(func.count(Factory.id)).where(Factory.org_id == user.org_id)
+            select(func.count(FactoryRow.id)).where(FactoryRow.org_id == user.org_id)
         )
         or 0
     )
     rows = await session.execute(
-        select(Factory, _live_automation_count())
-        .where(Factory.org_id == user.org_id)
-        .order_by(Factory.created_at.desc(), Factory.id.desc())
+        select(FactoryRow, _live_automation_count())
+        .where(FactoryRow.org_id == user.org_id)
+        .order_by(FactoryRow.created_at.desc(), FactoryRow.id.desc())
         .limit(limit)
         .offset(offset)
     )
     return FactoryListResponse(
-        factories=[factory_response(factory, count) for factory, count in rows.all()],
+        factories=[
+            Factory.from_factory(factory, count) for factory, count in rows.all()
+        ],
         total=total,
     )
 
@@ -288,11 +295,11 @@ async def get_factory(
     factory_id: uuid.UUID,
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     """Get a factory."""
     factory = await get_org_factory(session, user.org_id, factory_id)
     count = await _count_live(session, factory.id)
-    return factory_response(factory, count)
+    return Factory.from_factory(factory, count)
 
 
 @router.patch("/{factory_id}")
@@ -301,7 +308,7 @@ async def rename_factory(
     data: FactoryUpdate,
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     """Rename a factory."""
     factory = await get_org_factory(session, user.org_id, factory_id)
     assert_direct_factory_edit_allowed(factory)
@@ -309,7 +316,7 @@ async def rename_factory(
     await session.flush()
     await session.refresh(factory)
     count = await _count_live(session, factory.id)
-    return factory_response(factory, count)
+    return Factory.from_factory(factory, count)
 
 
 @router.get("/{factory_id}/outcome-keys")
@@ -319,7 +326,7 @@ async def get_factory_outcome_keys(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> dict[str, OutcomeKeyDefinition]:
     factory = await get_org_factory(session, user.org_id, factory_id)
-    return _outcome_key_definitions(factory)
+    return OutcomeKeys.read(factory.outcome_keys).supported
 
 
 @router.put("/{factory_id}/outcome-keys/{key}")
@@ -329,28 +336,29 @@ async def put_factory_outcome_key(
     data: OutcomeKeyDefinition,
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     _checked_outcome_key(key)
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
     assert_direct_factory_edit_allowed(factory)
     keys = _outcome_keys(factory)
-    current = OutcomeKeyDefinition.model_validate(keys[key]) if key in keys else None
-    if (
-        current is not None
-        and current != data
-        and await factory_outcome_key_in_use(session, factory.id, key)
-    ):
+    current = (
+        OutcomeKeys.read({key: keys[key]}).supported.get(key) if key in keys else None
+    )
+    unreadable = key in keys and current is None
+    changed = unreadable or (current is not None and not _same_meaning(current, data))
+    if changed and await factory_outcome_key_in_use(session, factory.id, key):
         raise _key_conflict(key)
-    if current is None and len(keys) >= MAX_OUTCOME_KEYS:
+    if key not in keys and len(keys) >= MAX_OUTCOME_KEYS:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "Too many outcome keys"
         )
-    keys[key] = data.model_dump(by_alias=True, exclude_defaults=True)
-    factory.outcome_keys = keys
-    await session.flush()
-    await session.refresh(factory)
+    if changed or current is None:
+        keys[key] = _stored_definition(data)
+        factory.outcome_keys = keys
+        await session.flush()
+        await session.refresh(factory)
     count = await _count_live(session, factory.id)
-    return factory_response(factory, count)
+    return Factory.from_factory(factory, count)
 
 
 @router.delete(
@@ -374,6 +382,71 @@ async def delete_factory_outcome_key(
     keys.pop(key)
     factory.outcome_keys = keys
     await session.flush()
+
+
+# A factory has one page for now. A row is keyed by its page id, so more pages
+# later need no migration.
+_PAGE_ID = "default"
+
+
+@router.get("/{factory_id}/pages/default")
+async def get_factory_page(
+    factory_id: uuid.UUID,
+    user: AuthenticatedUser = Depends(_require_view_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> FactoryPage:
+    """The page and its saved layout. Reading never creates the page."""
+    factory = await get_org_factory(session, user.org_id, factory_id)
+    row = await session.get(FactoryPageRow, (factory.id, _PAGE_ID))
+    if row is None:
+        return FactoryPage(cards=None, version=0)
+    return FactoryPage(cards=row.cards, version=row.version)
+
+
+@router.put("/{factory_id}/pages/default")
+async def put_factory_page(
+    factory_id: uuid.UUID,
+    data: FactoryPageUpdate,
+    user: AuthenticatedUser = Depends(_require_manage_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> FactoryPage:
+    """Replace the page's layout. 409 when someone else saved it in the meantime.
+
+    Spec-managed factories are allowed: the layout is the users' part, and a spec
+    update never writes it. A card id is not checked against the factory's
+    declarations, so a page still saves after a spec update removed one of its
+    cards.
+    """
+    factory = await get_org_factory(session, user.org_id, factory_id)
+    cards = (
+        None
+        if data.cards is None
+        else [card.model_dump(mode="json") for card in data.cards]
+    )
+    if data.version == 0:
+        insert = sqlite_insert if using_sqlite() else pg_insert
+        statement = (
+            insert(FactoryPageRow)
+            .values(factory_id=factory.id, page_id=_PAGE_ID, cards=cards, version=1)
+            .on_conflict_do_nothing()
+        )
+    else:
+        statement = (
+            update(FactoryPageRow)
+            .where(
+                FactoryPageRow.factory_id == factory.id,
+                FactoryPageRow.page_id == _PAGE_ID,
+                FactoryPageRow.version == data.version,
+            )
+            .values(cards=cards, version=data.version + 1)
+        )
+    saved = await session.execute(statement.returning(FactoryPageRow))
+    row = saved.scalars().first()
+    if row is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Someone else changed this page. Load it again."
+        )
+    return FactoryPage(cards=row.cards, version=row.version)
 
 
 @router.delete("/{factory_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -411,14 +484,14 @@ async def delete_factory(
     # assignment cannot commit between the two. On PostgreSQL the row lock above
     # already holds assignments back, and this statement reads after it.
     deleted = await session.execute(
-        delete(Factory)
+        delete(FactoryRow)
         .where(
-            Factory.id == factory.id,
+            FactoryRow.id == factory.id,
             ~exists().where(
                 Automation.factory_id == factory.id, Automation.deleted_at.is_(None)
             ),
         )
-        .returning(Factory.id)
+        .returning(FactoryRow.id)
         .execution_options(synchronize_session=False)
     )
     if deleted.first() is None:

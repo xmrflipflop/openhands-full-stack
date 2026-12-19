@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **290 sub-features**.
+The map has **293 sub-features**.
 
 ## Baseline preconditions
 
@@ -76,7 +76,7 @@ them honest: [../maintenance.md](../maintenance.md).
 
 | ID | Family | What it covers | Entry points | Needs | Sub-features |
 |---|---|---|---|---|---|
-| F01 | [Service status, version and API contract](F01-service-status.md) | liveness, readiness, SDK and service versions, OpenAPI document, router order, base path | `GET /health`, `/ready`, `/sdk-version`, `/server_info`, `/api/automation/openapi.json` | baseline | 7 |
+| F01 | [Service status, version and API contract](F01-service-status.md) | liveness, readiness, SDK and service versions, deployment timeouts, OpenAPI document, router order, base path | `GET /health`, `/ready`, `/sdk-version`, `/server_info`, `/api/automation/openapi.json`, `/v1/service/deployment-timeouts` | baseline | 8 |
 | F02 | [Authentication and CORS](F02-auth-and-cors.md) | local key in header and bearer forms, session-key rotation, public routes, org scoping, permissions, auth cache, upstream errors, CORS | every `/v1` route | baseline | 18 |
 | F03 | [Capabilities and preflight validation](F03-capabilities-and-validate.md) | capabilities by configuration and readiness, schedule, trigger, sample-event and profile validation | `GET /v1/capabilities`, `POST /v1/validate` | baseline | 17 |
 | F04 | [Tarball uploads](F04-uploads.md) | upload, size and type limits, list, get, delete, use by an automation | `/v1/uploads` | baseline | 13 |
@@ -94,8 +94,8 @@ them honest: [../maintenance.md](../maintenance.md).
 | F16 | [The run's contract with the Agent Server](F16-agent-server-contract.md) | bash command and output, uploads cleanup, conversation tags, model profiles, agent-server failures | Agent Server `/api/...` | baseline; `llm`, `pypi` | 8 |
 | F17 | [Stream sources (Slack Socket Mode)](F17-stream-sources.md) | stream supervisor, config parsing, retries, kill switch, Socket Mode delivery | the stream supervisor (no route) | baseline; a real Slack app for two blocked bullets | 7 |
 | F18 | [Usage totals for the OpenHands server](F18-usage-report.md) | instance-wide automation count behind the service key, unconfigured and wrong-key refusals | `GET /v1/usage` | baseline | 3 |
-| F19 | [Factories](F19-factories.md) | factory create, rename, outcome-key registry, create or assign an automation, list filters (`factory_id`, `in_factory`), delete, factory lookup, change audit | `/v1/factories`, `/v1/factories/{factory_id}/outcome-keys`, `factory_id` and `in_factory` on `GET /v1`, `factory_id` on `/v1/{id}`, `GET /v1/service/factories` | baseline | 9 |
-| F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values and aggregates | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate` | baseline | 8 |
+| F19 | [Factories](F19-factories.md) | factory create, rename, outcome-key registry, page layout, create or assign an automation, list filters (`factory_id`, `in_factory`), delete, factory lookup, change audit | `/v1/factories`, `/v1/factories/{factory_id}/outcome-keys`, `/v1/factories/{factory_id}/pages/default`, `factory_id` and `in_factory` on `GET /v1`, `factory_id` on `/v1/{id}`, `GET /v1/service/factories` | baseline | 10 |
+| F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values and aggregates | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate`, `POST /v1/factories/{factory_id}/pages/default/reads` | baseline | 9 |
 
 ## Not mapped
 

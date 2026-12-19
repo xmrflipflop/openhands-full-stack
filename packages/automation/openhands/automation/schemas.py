@@ -5,7 +5,7 @@ import re
 import uuid
 import warnings
 from enum import StrEnum
-from typing import Annotated, Any, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -36,8 +36,10 @@ from openhands.automation.outcome_parsers import (
 from openhands.automation.outcome_shapes import TableColumn, check_table_columns
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
+    OutcomeAggregation,
     OutcomeGrain,
-    OutcomeSemantics,
+    OutcomeKind,
+    OutcomeReporting,
     OutcomeShape,
     OutcomeValueType,
     validate_outcome_key,
@@ -69,6 +71,10 @@ from openhands.automation.utils.timeout import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.workspace import RepoSource
+
+
+if TYPE_CHECKING:
+    from openhands.automation.models import Factory as FactoryRow
 
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
@@ -1424,22 +1430,50 @@ class AutomationListResponse(BaseModel):
 
 
 class OutcomeKeyDefinition(BaseModel):
-    """A registered outcome key. Grows by optional fields, never by reshaping."""
+    """A registered outcome key.
+
+    To change this model, add an optional field with a default, or bump
+    ``contract``. A reshape needs a contract number, a fixture of the old shape
+    in ``tests/test_outcome_key_contract.py``, and a rule for keys of the old
+    contract. The schema snapshot test fails until you do one of them.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     value_type: OutcomeValueType = Field(alias="type")
-    semantics: OutcomeSemantics = Field(
-        default="increment",
+    # Keys are stored with exclude_defaults=True, so contract 0 is stored as no
+    # field at all. The default must stay 0: changing it would change the
+    # contract of every stored key.
+    contract: int = Field(
+        default=0,
+        strict=True,
         description=(
-            "increment: every fact counts, which is how keys worked before "
-            "semantics existed. total: a fact is the total for one period, and "
-            "the latest report for a period replaces earlier ones."
+            "The contract version of this key. 0 is the alpha shape, and a stored "
+            "key with no contract is contract 0. The service writes contract 1. A "
+            "request may send 0 or 1."
+        ),
+    )
+    reporting: OutcomeReporting = Field(
+        default="events",
+        description=(
+            "How the plugin reports the number. events: one fact for each event, "
+            "and every fact counts. periods: one number for each period, and the "
+            "latest report for a period replaces earlier ones."
+        ),
+    )
+    kind: OutcomeKind = Field(
+        default="flow",
+        description=(
+            "What the number means. flow: an amount that happened, so amounts add "
+            "up over time. level: a reading of how much exists at a time, so "
+            "readings do not add up over time."
         ),
     )
     grain: OutcomeGrain | None = Field(
         default=None,
-        description="The period size of a total. Required for a total, and only then.",
+        description=(
+            "The period size of a key reported by period. Required then, and only then."
+        ),
     )
     shape: OutcomeShape | None = Field(
         default=None,
@@ -1453,16 +1487,37 @@ class OutcomeKeyDefinition(BaseModel):
         description="The columns of a table.v1 key. Required for it, and only then.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_semantics(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "semantics" in data:
+            raise ValueError(
+                "semantics was replaced by reporting and kind. "
+                "A total is reporting: periods"
+            )
+        return data
+
+    @field_validator("contract")
+    @classmethod
+    def check_contract(cls, value: int) -> int:
+        if value not in (0, 1):
+            raise ValueError(f"This release does not support contract {value}")
+        return value
+
     @model_validator(mode="after")
-    def check_semantics(self) -> "OutcomeKeyDefinition":
+    def check_reporting_and_kind(self) -> "OutcomeKeyDefinition":
         self._check_shape()
-        if self.semantics == "total":
+        if self.kind == "level" and self.value_type != "number":
+            raise ValueError("A level must be a number")
+        if self.reporting == "periods":
             if self.grain is None:
-                raise ValueError("A total needs a grain: hour, day, week or month")
+                raise ValueError(
+                    "A key reported by period needs a grain: hour, day, week or month"
+                )
             if self.value_type != "number":
-                raise ValueError("A total must be a number")
+                raise ValueError("A key reported by period must be a number")
         elif self.grain is not None:
-            raise ValueError("grain applies only to a total")
+            raise ValueError("grain applies only to a key reported by period")
         return self
 
     def _check_shape(self) -> None:
@@ -1472,11 +1527,27 @@ class OutcomeKeyDefinition(BaseModel):
             return
         if self.value_type != "json":
             raise ValueError("A shape applies only to a json key")
-        if self.semantics != "increment":
-            raise ValueError("A key with a shape must use increment semantics")
+        if self.reporting != "events" or self.kind != "flow":
+            raise ValueError(
+                "A key with a shape must be a flow reported for each event"
+            )
         if self.columns is None:
             raise ValueError("A table.v1 key needs columns")
         check_table_columns(self.columns)
+
+
+class UnsupportedOutcomeKey(BaseModel):
+    """A stored outcome key this release cannot read."""
+
+    key: str
+    contract: int | None = Field(
+        default=None,
+        description=(
+            "The contract the stored key declares: 0 when it declares none. "
+            "None when the stored value is not an integer."
+        ),
+    )
+    reason: str
 
 
 class FactoryCreate(BaseModel):
@@ -1523,23 +1594,243 @@ class FactoryUpdate(BaseModel):
         return stripped
 
 
-class FactoryResponse(BaseModel):
+class FactoryMetricCardDisplay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    unit: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    precision: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class FactoryMetricCardDefaultView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size: Literal["small", "tall", "large", "full"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    chart: Literal["none", "sparkline"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    group_by: Literal["none", "hour", "day", "week"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    headline: Literal["window_total", "rate", "last"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    per: Literal["hour", "day", "week"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    rate_of: OutcomeAggregation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    compare: Literal["previous_window"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecPluginMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    repo_path: str | None = None
+    requested_ref: str | None = None
+    resolved_ref: str | None = None
+
+
+class FactorySpecAutomationPluginMetadata(FactorySpecPluginMetadata):
+    same_repository: bool = False
+
+
+class FactorySpecAutomationMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    factory_automation_key: str
+    automation_id: uuid.UUID
+    plugin: FactorySpecAutomationPluginMetadata
+    config_template: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class FactorySpecMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    operation: OutcomeAggregation
+
+
+class FactorySpecMetricCardMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(
+        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    type: Literal["metric"]
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    query: FactorySpecMetricCardQueryMetadata
+    display: FactoryMetricCardDisplay | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    default_view: FactoryMetricCardDefaultView | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecMetricsMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
+
+
+class FactorySpecMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["factory_spec"]
+    identifier: str
+    factory_plugin: FactorySpecPluginMetadata
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    manifest: dict[str, Any]
+    automations: list[FactorySpecAutomationMetadata] = Field(default_factory=list)
+    metrics: FactorySpecMetricsMetadata | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class Factory(BaseModel):
     id: uuid.UUID
     name: str
     description: str | None = None
     spec_identifier: str | None = None
-    spec_metadata: dict[str, Any] | None = None
+    spec_metadata: FactorySpecMetadata | None = None
     spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+    unsupported_outcome_keys: list[UnsupportedOutcomeKey] = Field(
+        default_factory=list,
+        description=(
+            "Stored keys this release cannot read. Their facts stay listable. "
+            "Submits and aggregate reads on them are refused."
+        ),
+    )
+    metric_cards: list[FactorySpecMetricCardMetadata] = Field(
+        default_factory=list,
+        description=(
+            "Installed factory metric card descriptors ordered by manifest order."
+        ),
+    )
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
     )
     created_at: UtcDatetime
     updated_at: UtcDatetime
 
+    @classmethod
+    def from_factory(cls, factory: "FactoryRow", automation_count: int) -> Self:
+        from openhands.automation.outcome_key_registry import OutcomeKeys
+
+        outcome_keys = OutcomeKeys.read(factory.outcome_keys)
+        spec_metadata = (
+            FactorySpecMetadata.model_validate(factory.spec_metadata)
+            if factory.spec_metadata is not None
+            else None
+        )
+        metric_cards = (
+            spec_metadata.metrics.cards
+            if spec_metadata and spec_metadata.metrics
+            else []
+        )
+        return cls(
+            id=factory.id,
+            name=factory.name,
+            description=factory.description,
+            spec_identifier=factory.spec_identifier,
+            spec_metadata=spec_metadata,
+            spec_managed=spec_metadata is not None,
+            outcome_keys=outcome_keys.supported,
+            unsupported_outcome_keys=outcome_keys.unsupported,
+            metric_cards=metric_cards,
+            automation_count=automation_count,
+            created_at=factory.created_at,
+            updated_at=factory.updated_at,
+        )
+
+
+FactoryResponse = Factory
+
+
+# A card the factory declares ("merged-prs") or a platform card ("platform:runs").
+# A declared id has no colon, so the two cannot clash.
+PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+MAX_PAGE_CARDS: Final[int] = 100
+# The version column is a 32-bit integer, and a save stores the sent version plus one.
+MAX_PAGE_VERSION: Final[int] = 2_147_483_646
+
+
+class FactoryPagePlacement(BaseModel):
+    """One card on a page. ``view`` holds only the settings someone changed.
+
+    It has the fields of a declaration's ``default_view``, so a card is declared
+    and placed in the same words.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 64 for a declared id, 9 more for the platform prefix.
+    card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    view: FactoryMetricCardDefaultView = Field(
+        default_factory=FactoryMetricCardDefaultView
+    )
+
+
+class FactoryPageUpdate(BaseModel):
+    """The whole layout, in order. ``cards: null`` goes back to the default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactoryPagePlacement] | None = Field(..., max_length=MAX_PAGE_CARDS)
+    version: int = Field(
+        ...,
+        ge=0,
+        le=MAX_PAGE_VERSION,
+        description="The version this edit started from",
+    )
+
+    @field_validator("cards")
+    @classmethod
+    def each_card_once(
+        cls, value: list[FactoryPagePlacement] | None
+    ) -> list[FactoryPagePlacement] | None:
+        ids = [card.card_id for card in value or []]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a card can be placed only once on a page")
+        return value
+
+
+class FactoryPage(BaseModel):
+    """The factory's page. ``cards`` is null until someone saves a layout.
+
+    The placements are returned as stored, so a setting this release no longer
+    knows does not fail the read. The caller skips what it cannot draw.
+    """
+
+    id: str = "default"
+    name: str = "Default"
+    cards: list[dict[str, Any]] | None
+    version: int = Field(..., description="0 until the first save")
+
 
 class FactoryListResponse(BaseModel):
-    factories: list[FactoryResponse]
+    factories: list[Factory]
     total: int
 
 
