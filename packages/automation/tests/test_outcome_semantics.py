@@ -24,8 +24,8 @@ async def world(async_session, mock_authenticated_user, outcome_auth):  # noqa: 
         org_id=mock_authenticated_user.org_id,
         name="Semantics factory",
         outcome_keys={
-            "merged": {"type": "number", "semantics": "total", "grain": "week"},
-            "deploys": {"type": "number", "semantics": "total", "grain": "day"},
+            "merged": {"type": "number", "reporting": "periods", "grain": "week"},
+            "deploys": {"type": "number", "reporting": "periods", "grain": "day"},
             "lines": {"type": "number"},
         },
     )
@@ -73,9 +73,9 @@ async def test_a_later_total_replaces_an_earlier_one_for_the_same_period(
     total = await aggregate(async_client, factory, "merged")
     assert (total["value"], total["count"]) == (27, 2)
     weekly = await aggregate(async_client, factory, "merged", group_by="week")
-    assert [(b["bucket"], b["value"]) for b in weekly["buckets"]] == [
-        ("2025-11-17", 15),
-        ("2025-11-24", 12),
+    assert [(p["time"], p["value"]) for p in weekly["points"]] == [
+        ("2025-11-17T00:00:00Z", 15),
+        ("2025-11-24T00:00:00Z", 12),
     ]
     listed = await async_client.get(
         f"{FACTORIES}/{factory.id}/outcomes/values", params={"key": "merged"}
@@ -244,9 +244,9 @@ async def test_an_increment_counts_when_it_happened_and_not_when_it_arrived(
         group_by="day",
         until=(datetime.now(UTC) - timedelta(hours=1)).isoformat(),
     )
-    assert [(b["bucket"], b["value"]) for b in daily["buckets"]] == [
-        ("2025-11-23", 2),
-        ("2025-11-24", 3),
+    assert [(p["time"], p["value"]) for p in daily["points"]] == [
+        ("2025-11-23T00:00:00Z", 2),
+        ("2025-11-24T00:00:00Z", 3),
     ]
     recent = await aggregate(
         async_client,
@@ -300,40 +300,44 @@ async def test_the_registry_checks_semantics_and_protects_keys_in_use(
     factory, automation, _ = world
     url = f"{FACTORIES}/{factory.id}/outcome-keys"
     for definition in [
-        {"type": "number", "semantics": "total"},
-        {"type": "string", "semantics": "total", "grain": "day"},
+        {"type": "number", "reporting": "periods"},
+        {"type": "string", "reporting": "periods", "grain": "day"},
         {"type": "number", "grain": "day"},
-        {"type": "number", "semantics": "total", "grain": "year"},
+        {"type": "number", "reporting": "periods", "grain": "year"},
         {"type": "number", "semantics": "gauge"},
     ]:
         response = await async_client.put(f"{url}/fresh", json=definition)
         assert response.status_code == 422, (definition, response.text)
 
     created = await async_client.put(
-        f"{url}/fresh", json={"type": "number", "semantics": "total", "grain": "month"}
+        f"{url}/fresh",
+        json={"type": "number", "reporting": "periods", "grain": "month"},
     )
     assert created.status_code == 200, created.text
     assert created.json()["outcome_keys"]["fresh"] == {
         "type": "number",
-        "semantics": "total",
+        "contract": 1,
+        "reporting": "periods",
+        "kind": "flow",
         "grain": "month",
         "shape": None,
         "columns": None,
     }
     unused = await async_client.put(
-        f"{url}/fresh", json={"type": "number", "semantics": "total", "grain": "day"}
+        f"{url}/fresh", json={"type": "number", "reporting": "periods", "grain": "day"}
     )
     assert unused.status_code == 200, unused.text
 
     await submit(async_client, automation, payload={"merged": 1}, period="2025-W48")
     for definition in [
-        {"type": "number", "semantics": "total", "grain": "day"},
+        {"type": "number", "reporting": "periods", "grain": "day"},
         {"type": "number"},
     ]:
         refused = await async_client.put(f"{url}/merged", json=definition)
         assert refused.status_code == 409, refused.text
     same = await async_client.put(
-        f"{url}/merged", json={"type": "number", "semantics": "total", "grain": "week"}
+        f"{url}/merged",
+        json={"type": "number", "reporting": "periods", "grain": "week"},
     )
     assert same.status_code == 200, same.text
 
