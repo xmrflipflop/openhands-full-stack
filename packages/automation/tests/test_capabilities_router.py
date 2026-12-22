@@ -216,6 +216,7 @@ class TestGetCapabilities:
         assert "kvStore" in body["features"]
         assert "customTarball" in body["features"]
         assert "factories" in body["features"]
+        assert "factoryPageCardDisplay" in body["features"]
         assert "factoryMetricCardReads" in body["features"]
         assert "outcomes" in body["features"]
         assert "automationDescription" in body["features"]
@@ -223,6 +224,7 @@ class TestGetCapabilities:
         assert "pluginConfigUpdate" in body["features"]
         assert "serviceAccountRunAs" in body["features"]
         assert "automationVisibility" in body["features"]
+        assert "allHandsMode" in body["features"]
         # The list follows the pinned SDK's providers, so an SDK bump that adds
         # one (Azure DevOps in 1.58.0) is advertised without a change here.
         assert body["repoProviders"] == sorted(p.value for p in GitProvider)
