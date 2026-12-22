@@ -26,7 +26,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from openhands.automation.outcome_values import (
     OutcomeGrain,
-    OutcomeSemantics,
+    OutcomeKind,
+    OutcomeReporting,
     OutcomeShape,
 )
 from openhands.automation.providers import DEFAULT_VERIFIER as DEFAULT_SIGNATURE_SCHEME
@@ -124,14 +125,22 @@ class Factory(Base):
 
     @property
     def outcome_key_types(self) -> dict[str, str]:
-        return {key: spec["type"] for key, spec in (self.outcome_keys or {}).items()}
+        return {
+            key: spec["type"]
+            for key, spec in (self.outcome_keys or {}).items()
+            if isinstance(spec, dict) and "type" in spec
+        }
 
-    def outcome_semantics(
+    def outcome_contract(
         self, key: str
-    ) -> tuple[OutcomeSemantics, OutcomeGrain | None]:
-        """How the key's facts combine, and the period grain of a total."""
+    ) -> tuple[OutcomeKind, OutcomeReporting, OutcomeGrain | None]:
+        """What the key's number means, how it is reported, and its period grain."""
         spec = (self.outcome_keys or {}).get(key, {})
-        return spec.get("semantics", "increment"), spec.get("grain")
+        return (
+            spec.get("kind", "flow"),
+            spec.get("reporting", "events"),
+            spec.get("grain"),
+        )
 
     def outcome_shape(
         self, key: str
@@ -147,6 +156,29 @@ Index(
     Factory.spec_identifier,
     unique=True,
 )
+
+
+class FactoryPage(Base):
+    """The saved layout of one page of a factory. No row means nobody saved it."""
+
+    __tablename__ = "factory_pages"
+
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("factories.id", ondelete="CASCADE"), primary_key=True
+    )
+    page_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # NULL: never arranged, or reset. []: emptied on purpose.
+    cards: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=utcnow,
+        nullable=False,
+    )
 
 
 class Automation(Base):
@@ -782,6 +814,9 @@ class AutomationChangeEvent(Base):
     ``automation_id`` has no foreign key, so a row outlives its automation.
     ``org_id`` is copied from the automation, so reads stay org-scoped without
     a join.
+
+    A row is also what the enterprise Audit Log is fed from: it stays
+    ``audit_pending`` until ``audit_forwarder.py`` has sent it there.
     """
 
     __tablename__ = "automation_change_events"
@@ -790,6 +825,13 @@ class AutomationChangeEvent(Base):
             "ix_automation_change_events_automation_created",
             "automation_id",
             "created_at",
+        ),
+        # Partial on PostgreSQL: a row is pending only until the Audit Log
+        # has it.
+        Index(
+            "ix_automation_change_events_audit_pending",
+            "created_at",
+            postgresql_where=text("audit_pending"),
         ),
     )
 
@@ -806,6 +848,11 @@ class AutomationChangeEvent(Base):
     # for Git sync, or the label a session set (utils/change_events.py)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     changed_fields: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    # True until the enterprise Audit Log has this change. Never set for a row
+    # from before the forwarding existed, or for a draft's test-run automation.
+    audit_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     # Each flush sets its own microsecond value, so a create and an update in
     # the same second still list newest first (see Automation.created_at).
     created_at: Mapped[datetime] = mapped_column(
