@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import {
   choicesFor,
   resolveCardView,
+  viewChanges,
   type ViewOption,
 } from "#/components/features/factories/factory-card-options";
 import {
@@ -53,6 +54,7 @@ const VALUE_LABEL: Record<ViewOption, Record<string, I18nKey>> = {
     none: I18nKey.FACTORY_CARDS$CHART_NONE,
     sparkline: I18nKey.FACTORY_CARDS$CHART_SPARKLINE,
     bars: I18nKey.FACTORY_CARDS$CHART_BARS,
+    share: I18nKey.FACTORY_CARDS$CHART_SHARE,
   },
   footer: {
     count: I18nKey.FACTORY_CARDS$FOOTER_OPTION_COUNT,
@@ -105,6 +107,7 @@ export function FactoryCardOptionsPopover({
           placed.size,
           card.viewChoices,
           metricView.window,
+          metricView,
         )
       : null;
   const options = choices
@@ -115,12 +118,14 @@ export function FactoryCardOptionsPopover({
   const set = <K extends ViewOption>(option: K, value: string) =>
     card.kind === "metric" &&
     layout.setView(
-      card.id,
-      option,
-      // The declared default is not saved, so a later default change reaches the card.
-      value === card.declaration.view[option]
-        ? undefined
-        : (value as MetricCardView[K]),
+      placed.placementId,
+      viewChanges(
+        card,
+        placed.size,
+        placed.view,
+        option,
+        value as MetricCardView[K],
+      ),
     );
 
   return (
@@ -133,7 +138,7 @@ export function FactoryCardOptionsPopover({
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         aria-controls={isOpen ? id : undefined}
-        data-testid={`factory-card-options-${card.id}`}
+        data-testid={`factory-card-options-${placed.placementId}`}
         onClick={() => {
           // The popover is 16rem wide and hangs left of the trigger: open it
           // rightwards when the card's list has no room on that side.
@@ -175,11 +180,10 @@ export function FactoryCardOptionsPopover({
               maxLength={CARD_TITLE_MAX_LENGTH}
               placeholder={name}
               onChange={(event) =>
-                layout.setView(
-                  card.id,
-                  "title",
-                  event.target.value === "" ? undefined : event.target.value,
-                )
+                layout.setView(placed.placementId, {
+                  title:
+                    event.target.value === "" ? undefined : event.target.value,
+                })
               }
               className={FIELD_CLASS}
             />
@@ -208,7 +212,7 @@ export function FactoryCardOptionsPopover({
               type="button"
               data-testid="factory-card-options-reset"
               disabled={!placed.view}
-              onClick={() => layout.resetView(card.id)}
+              onClick={() => layout.resetView(placed.placementId)}
               className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted hover:bg-interactive-hover hover:text-content disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
             >
               {t(I18nKey.FACTORY_CARDS$OPTIONS_RESET)}
