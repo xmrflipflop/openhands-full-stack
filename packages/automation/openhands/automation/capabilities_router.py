@@ -87,6 +87,10 @@ _STATIC_FEATURES = (
     "factories",
     # A card placed on a factory page can be saved with its own title and footer.
     "factoryPageCardDisplay",
+    # A placement on a factory page keeps its own saved options.
+    "factoryPageCardOptions",
+    # A page can place Canvas sample cards (`sample:` ids) and keep their options.
+    "factoryPageSampleCards",
     "mcpTools",
     "presetPlugin",
     "presetPrompt",
