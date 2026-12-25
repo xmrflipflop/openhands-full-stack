@@ -38,6 +38,7 @@ from openhands.automation.auth import (
 from openhands.automation.backends import get_backend
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory.card_options import sweep_removed_cards
 from openhands.automation.factory.metrics import collect_factory_outcome_keys
 from openhands.automation.factory.router import (
     authorize_factory_change,
@@ -126,10 +127,10 @@ from openhands.automation.schemas import (
     CreateAutomationRequest,
     EventTrigger,
     Factory,
+    FactoryMetrics,
     FactorySpecAutomationMetadata,
     FactorySpecAutomationPluginMetadata,
     FactorySpecMetadata,
-    FactorySpecMetricsMetadata,
     FactorySpecPluginMetadata,
     RunCompleteRequest,
     RunPhaseRequest,
@@ -667,14 +668,9 @@ async def _factory_spec_install_response(
 
 def _factory_metrics_metadata(
     preflight: FactorySpecPreflightResponse,
-) -> FactorySpecMetricsMetadata | None:
+) -> FactoryMetrics | None:
     assert preflight.factory is not None
-    metrics = preflight.factory.manifest.metrics
-    if metrics is None:
-        return None
-    return FactorySpecMetricsMetadata.model_validate(
-        metrics.model_dump(mode="json", exclude_none=True)
-    )
+    return preflight.factory.manifest.metrics
 
 
 async def _apply_factory_spec_outcome_keys(
@@ -1311,6 +1307,7 @@ async def update_factory_spec_instance(
     )
     factory.spec_metadata = spec_metadata.model_dump(mode="json", exclude_none=True)
     await session.flush()
+    await sweep_removed_cards(session, factory)
     for automation in touched:
         await mark_git_sync_dirty(session, automation)
     return await _factory_spec_install_response(session, factory)

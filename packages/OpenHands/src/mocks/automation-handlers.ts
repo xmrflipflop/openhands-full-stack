@@ -16,6 +16,8 @@ import type {
   AutomationRun,
   AutomationRunsResponse,
   Factory,
+  FactoryCardOptions,
+  FactoryCardOptionsEntry,
   FactoryPage,
 } from "#/types/automation";
 import { AutomationRunStatus } from "#/types/automation";
@@ -23,6 +25,7 @@ import {
   MOCK_AUTOMATIONS_RESPONSE,
   MOCK_FACTORIES,
   MOCK_MERGED_PRS_PER_DAY,
+  MOCK_OPEN_PRS_ROWS,
 } from "./automations.mock";
 import { MOCK_AUTOMATION_RUNS } from "./automation-runs.mock";
 import { randomUUID } from "#/utils/random-uuid";
@@ -77,6 +80,8 @@ const CAPABILITIES: DeploymentCapabilities = {
     "factoryMetricCardReads",
     // The page saves card titles and footers (OpenHands/automation PR #952).
     "factoryPageCardDisplay",
+    // Each placement's options are saved apart from the layout (OpenHands/automation PR #954).
+    "factoryPageCardOptions",
   ],
   repoProviders: ["bitbucket", "github", "gitlab"],
   eventSources: [
@@ -306,6 +311,20 @@ function mockFactoryCardRead(factory: Factory, cardId: string, asOf: Date) {
       error: { code: "card_not_found", message: `No card ${cardId}` },
     };
   }
+  if (card.type === "table") {
+    return {
+      card_id: cardId,
+      as_of: asOfIso,
+      result: {
+        type: "table",
+        rows: MOCK_OPEN_PRS_ROWS,
+        total_rows: 5,
+        snapshot_at: asOfIso,
+        headline: 5,
+      },
+      error: null,
+    };
+  }
   if (card.default_view?.group_by === "day") {
     const today = until - (until % DAY_MS);
     const first = today - (MOCK_MERGED_PRS_PER_DAY.length - 1) * DAY_MS;
@@ -363,6 +382,35 @@ const factoryPageOf = (factoryId: string): FactoryPage =>
     cards: null,
     version: 0,
   };
+
+/** Saved card options by factory id, then placement id. */
+const factoryCardOptions = new Map<
+  string,
+  Map<string, FactoryCardOptionsEntry>
+>();
+
+/** Placement id to card id on the saved layout, or null for the default layout. */
+function placementsOnPage(factoryId: string): Map<string, string> | null {
+  const { cards } = factoryPageOf(factoryId);
+  return cards
+    ? new Map(
+        cards.map(({ card_id: cardId, placement_id: placementId }) => [
+          placementId ?? cardId,
+          cardId,
+        ]),
+      )
+    : null;
+}
+
+/** Like the service: a saved layout drops the options of the placements it no longer has. */
+function sweepCardOptions(factoryId: string) {
+  const placed = placementsOnPage(factoryId);
+  const saved = factoryCardOptions.get(factoryId);
+  saved?.forEach((entry, placementId) => {
+    const cardId = placed ? placed.get(placementId) : placementId;
+    if (cardId !== entry.card_id) saved.delete(placementId);
+  });
+}
 
 function toDraftResponse(draft: MockDraft): AutomationDraftApiResponse {
   return {
@@ -479,7 +527,66 @@ export const AUTOMATION_HANDLERS = [
       const current = factoryPageOf(factoryId);
       const saved = { ...current, cards, version: current.version + 1 };
       factoryPages.set(factoryId, saved);
+      sweepCardOptions(factoryId);
       return HttpResponse.json(saved);
+    },
+  ),
+
+  // GET .../pages/default/card-options — Each placement's saved options.
+  http.get(
+    "*/api/automation/v1/factories/:id/pages/default/card-options",
+    ({ params }) =>
+      HttpResponse.json({
+        options: [
+          ...(factoryCardOptions.get(String(params.id))?.values() ?? []),
+        ],
+      }),
+  ),
+
+  // PATCH .../card-options/:placementId — Set (a value) or clear (null) options.
+  http.patch(
+    "*/api/automation/v1/factories/:id/pages/default/card-options/:placementId",
+    async ({ params, request }) => {
+      const factoryId = String(params.id);
+      const placementId = String(params.placementId);
+      const placed = placementsOnPage(factoryId);
+      const cardId = placed ? placed.get(placementId) : placementId;
+      if (!cardId) {
+        return HttpResponse.json(
+          { detail: "That placement is not on the page" },
+          { status: 404 },
+        );
+      }
+      const { options } = (await request.json()) as {
+        options: FactoryCardOptions;
+      };
+      const saved = factoryCardOptions.get(factoryId) ?? new Map();
+      const merged = Object.fromEntries(
+        Object.entries({
+          ...saved.get(placementId)?.options,
+          ...options,
+        }).filter(([, value]) => value !== null && value !== undefined),
+      );
+      const entry = {
+        placement_id: placementId,
+        card_id: cardId,
+        options: merged,
+      };
+      if (Object.keys(merged).length > 0) saved.set(placementId, entry);
+      else saved.delete(placementId);
+      factoryCardOptions.set(factoryId, saved);
+      return HttpResponse.json(entry);
+    },
+  ),
+
+  // DELETE .../card-options/:placementId — Back to the card's declaration.
+  http.delete(
+    "*/api/automation/v1/factories/:id/pages/default/card-options/:placementId",
+    ({ params }) => {
+      factoryCardOptions
+        .get(String(params.id))
+        ?.delete(String(params.placementId));
+      return new HttpResponse(null, { status: 204 });
     },
   ),
 
@@ -495,11 +602,14 @@ export const AUTOMATION_HANDLERS = [
           { status: 404 },
         );
       }
-      const body = (await request.json()) as { cards: { card_id: string }[] };
+      const body = (await request.json()) as {
+        cards: { card_id: string; placement_id?: string }[];
+      };
       const asOf = new Date();
-      const cards = body.cards.map(({ card_id: cardId }) =>
-        mockFactoryCardRead(factory, cardId, asOf),
-      );
+      const cards = body.cards.map(({ card_id: cardId, placement_id }) => ({
+        placement_id: placement_id ?? cardId,
+        ...mockFactoryCardRead(factory, cardId, asOf),
+      }));
       if (!request.headers.get("accept")?.includes("text/event-stream")) {
         return HttpResponse.json({ cards });
       }

@@ -12,6 +12,9 @@ import type {
   AutomationKvKeysResponse,
   AutomationTrigger,
   Factory,
+  FactoryCardOptions,
+  FactoryCardOptionsEntry,
+  FactoryCardOptionsList,
   FactoryListResponse,
   FactoryPage,
   FactoryPagePlacement,
@@ -85,6 +88,8 @@ import {
   FACTORIES_FEATURE,
   FACTORY_METRIC_CARD_READS_FEATURE,
   FACTORY_PAGE_CARD_DISPLAY_FEATURE,
+  FACTORY_PAGE_CARD_OPTIONS_FEATURE,
+  FACTORY_PAGE_SAMPLE_CARDS_FEATURE,
   MAX_BUDGET_PER_RUN_FEATURE,
 } from "#/constants/automation-form";
 import { AutomationImportRunBudgetError } from "#/utils/automation-export";
@@ -243,6 +248,8 @@ interface FactoryPageCardReadWirePoint {
 
 interface FactoryPageCardReadWireEntry {
   card_id: string;
+  /** Absent from a service that predates placement ids: the card id stands in. */
+  placement_id?: string;
   as_of: string;
   result?:
     | {
@@ -255,6 +262,8 @@ interface FactoryPageCardReadWireEntry {
         type: "time_series";
         group_by?: string;
         points?: FactoryPageCardReadWirePoint[];
+        /** A ratio's operand totals divided over the window; absent on older services. */
+        window_value?: number | null;
         window?: { label?: string; since?: string; until?: string };
       }
     | {
@@ -307,6 +316,7 @@ function combineBuckets(
 function seriesResult(
   points: readonly FactoryPageCardReadWirePoint[],
   request: ScalarMetricCardReadRequest | undefined,
+  windowValue: number | null | undefined,
 ): Pick<
   MetricResult,
   "value" | "count" | "headline" | "headlineBucket" | "total"
@@ -340,7 +350,11 @@ function seriesResult(
     };
   }
   return {
-    value: combineBuckets(operation, reported),
+    // Buckets of a ratio cannot be combined; only the service can divide the window's totals.
+    value:
+      operation === "ratio"
+        ? (windowValue ?? null)
+        : combineBuckets(operation, reported),
     count: reported.reduce((a, point) => a + point.count, 0),
     headline,
     total,
@@ -351,9 +365,11 @@ function toMetricCardRead(
   entry: FactoryPageCardReadWireEntry,
   request?: MetricCardReadRequest,
 ): MetricCardRead {
+  const placementId = placementIdOf(entry);
   if (entry.error) {
     return {
       cardId: entry.card_id,
+      placementId,
       asOf: entry.as_of,
       error: entry.error,
     };
@@ -368,11 +384,13 @@ function toMetricCardRead(
     const points = result.points ?? [];
     return {
       cardId: entry.card_id,
+      placementId,
       asOf: entry.as_of,
       result: {
         ...seriesResult(
           points,
           request && "headline" in request ? request : undefined,
+          result.window_value,
         ),
         window,
         ...(isMetricBucket(result.group_by) && {
@@ -391,6 +409,7 @@ function toMetricCardRead(
   if (result?.type === "table") {
     return {
       cardId: entry.card_id,
+      placementId,
       asOf: entry.as_of,
       result: {
         type: "table",
@@ -405,6 +424,7 @@ function toMetricCardRead(
   }
   return {
     cardId: entry.card_id,
+    placementId,
     asOf: entry.as_of,
     result: {
       value: result?.value ?? null,
@@ -416,23 +436,60 @@ function toMetricCardRead(
   };
 }
 
+/** A service that predates placement ids answers with the card id alone. */
+const placementIdOf = (entry: FactoryPageCardReadWireEntry) =>
+  entry.placement_id ?? entry.card_id;
+
+/** The request an entry answers. Two placements of one card can ask for different headlines. */
+const requestFor = (
+  entry: FactoryPageCardReadWireEntry,
+  requests: readonly MetricCardReadRequest[],
+) => {
+  const placementId = placementIdOf(entry);
+  return requests.find((request) => request.placementId === placementId);
+};
+
 function toMetricCardReads(
   entries: readonly FactoryPageCardReadWireEntry[],
   requests: readonly MetricCardReadRequest[],
 ): MetricCardRead[] {
   return entries.map((entry) =>
-    toMetricCardRead(
-      entry,
-      requests.find((request) => request.cardId === entry.card_id),
-    ),
+    toMetricCardRead(entry, requestFor(entry, requests)),
   );
 }
 
 function metricReadRequestBody(requests: readonly MetricCardReadRequest[]) {
   return {
-    window: requests[0]?.window ?? "7d",
-    cards: requests.map((request) => ({ card_id: request.cardId })),
+    // The page window, for a card with no window of its own. A placement that
+    // chose its own window sends it as a preview, so it is not the page's.
+    window:
+      requests.find(
+        (request) => !("previewWindow" in request && request.previewWindow),
+      )?.window ?? "7d",
+    cards: requests.map((request) => {
+      const view = previewView(request);
+      return {
+        card_id: request.cardId,
+        // A service that predates placement ids refuses the field, and a card
+        // placed once needs none.
+        ...(request.placementId !== request.cardId && {
+          placement_id: request.placementId,
+        }),
+        // Only a service that saves card options lets a placement choose a
+        // window or buckets, and it reads this preview over the saved view.
+        ...(view && { view }),
+      };
+    }),
   };
+}
+
+function previewView(request: MetricCardReadRequest) {
+  if (!("headline" in request)) return null;
+  const view = {
+    ...(request.previewWindow && { window: request.previewWindow }),
+    ...(request.previewGroupBy && { group_by: request.previewGroupBy }),
+  };
+  return Object.keys(view).length > 0 ? view : null;
 }
 
 async function readFactoryCardStream(
@@ -463,18 +520,20 @@ async function readFactoryCardStream(
           .join("\n");
         if (!data) continue;
         const entry = JSON.parse(data) as FactoryPageCardReadWireEntry;
-        options.onCard(
-          toMetricCardRead(
-            entry,
-            requests.find((request) => request.cardId === entry.card_id),
-          ),
-        );
+        options.onCard(toMetricCardRead(entry, requestFor(entry, requests)));
       }
     }
   } finally {
     reader.releaseLock();
   }
 }
+
+const factoryCardOptionsPath = (factoryId: string, placementId?: string) =>
+  `${AUTOMATION_BASE_PATH}${getAutomationEndpoint("list")}/factories/${encodeURIComponent(
+    factoryId,
+  )}/pages/default/card-options${
+    placementId === undefined ? "" : `/${encodeURIComponent(placementId)}`
+  }`;
 
 // Local automation calls go to the automation sidecar that
 // `scripts/dev-with-automation.mjs` mounts behind the local agent-server.
@@ -1722,6 +1781,24 @@ class AutomationService {
     );
   }
 
+  /** Whether the active deployment saves each placement's card options apart from the layout. */
+  static supportsFactoryPageCardOptions(
+    capabilities: DeploymentCapabilities | null | undefined,
+  ): boolean {
+    return Boolean(
+      capabilities?.features?.includes(FACTORY_PAGE_CARD_OPTIONS_FEATURE),
+    );
+  }
+
+  /** Whether the active deployment saves sample cards in a factory page. */
+  static supportsFactoryPageSampleCards(
+    capabilities: DeploymentCapabilities | null | undefined,
+  ): boolean {
+    return Boolean(
+      capabilities?.features?.includes(FACTORY_PAGE_SAMPLE_CARDS_FEATURE),
+    );
+  }
+
   /**
    * Validate a draft without creating it. An invalid draft is a 200 carrying
    * field-addressed errors; only a malformed envelope is a 4xx.
@@ -2140,6 +2217,79 @@ class AutomationService {
 
     const { data } = await localAutomationAxios.put<FactoryPage>(path, body);
     return data;
+  }
+
+  /** The saved options of the placements on a factory's page. */
+  static async getFactoryCardOptions(
+    factoryId: string,
+  ): Promise<FactoryCardOptionsList> {
+    const active = getActiveBackend().backend;
+    const path = factoryCardOptionsPath(factoryId);
+
+    if (active.kind === "cloud") {
+      return callCloudProxy<FactoryCardOptionsList>({
+        backend: active,
+        method: "GET",
+        path,
+        headers: await buildAutomationRequestHeaders(),
+      });
+    }
+
+    const { data } =
+      await localAutomationAxios.get<FactoryCardOptionsList>(path);
+    return data;
+  }
+
+  /**
+   * Change one placement's saved options. Needs `manage_automations`. A
+   * field set to `null` goes back to the card's declaration. The service
+   * answers 404 for a placement that is not on the saved layout, and 422
+   * `view_not_supported` for an option the card's key cannot take.
+   */
+  static async patchFactoryCardOptions(
+    factoryId: string,
+    placementId: string,
+    options: FactoryCardOptions,
+  ): Promise<FactoryCardOptionsEntry> {
+    const active = getActiveBackend().backend;
+    const path = factoryCardOptionsPath(factoryId, placementId);
+
+    if (active.kind === "cloud") {
+      return callCloudProxy<FactoryCardOptionsEntry>({
+        backend: active,
+        method: "PATCH",
+        path,
+        body: { options },
+        headers: await buildAutomationRequestHeaders(),
+      });
+    }
+
+    const { data } = await localAutomationAxios.patch<FactoryCardOptionsEntry>(
+      path,
+      { options },
+    );
+    return data;
+  }
+
+  /** Reset one placement to its card's declaration. Needs `manage_automations`. */
+  static async deleteFactoryCardOptions(
+    factoryId: string,
+    placementId: string,
+  ): Promise<void> {
+    const active = getActiveBackend().backend;
+    const path = factoryCardOptionsPath(factoryId, placementId);
+
+    if (active.kind === "cloud") {
+      await callCloudProxy<unknown>({
+        backend: active,
+        method: "DELETE",
+        path,
+        headers: await buildAutomationRequestHeaders(),
+      });
+      return;
+    }
+
+    await localAutomationAxios.delete(path);
   }
 
   static async readFactoryPageCards(
